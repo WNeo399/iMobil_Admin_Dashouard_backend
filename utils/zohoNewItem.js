@@ -226,6 +226,18 @@ async function createZohoItem({ name, sku, rate, purchaseRate, categoryId, quali
 // (seen on the test), so each item gets them in a PUT after.
 // variants: [{ name, sku, rate }].
 // → { groupId, groupName, items: [{ itemId, sku, name, variant, rate, categoryId }], fieldErrors: { sku: message } } or { error }.
+//
+// Zoho refuses a group whose `attributes` list runs to 100 characters or
+// more ("Please ensure that the attributes has less than 100 characters" —
+// user 2026-11-30: four colours, Black / Silver / Glacier / Burgundy, are 105
+// as the JSON we send; two that went through were 93). So the group is made
+// with as many variants as fit, and the rest are added to it one by one
+// (addZohoGroupItem — the Add variant call, which sends no attributes list).
+// Should Zoho still say the list is too long, the group is tried again with
+// one variant fewer.
+const ATTRIBUTES_LIMIT = 100;
+const attributesOf = (attribute, list) => [{ name: attribute, options: list.map((c) => ({ name: c.name })) }];
+const attributesTooLong = (z) => /attributes.*less than 100 characters/i.test(String((z && (z.message || (z.error && z.error.message))) || ""));
 async function createZohoGroup({ name, attribute = "Option", variants, purchaseRate, categoryId, quality, classification, subClassification, deviceBrand, deviceSeries, compatibleModel }) {
   const customFields = [];
   const cf = (api_name, value) => { if (value) customFields.push({ api_name, value }); };
@@ -235,40 +247,70 @@ async function createZohoGroup({ name, attribute = "Option", variants, purchaseR
   cf("cf_device_series", deviceSeries);
   cf("cf_compatible_model", compatibleModel);
   cf("cf_quality", quality);
-  const body = {
-    group_name: name,
-    unit: "qty",
-    product_type: "goods",
-    item_type: "inventory",
-    attribute_name1: attribute,
-    attributes: [{ name: attribute, options: variants.map((c) => ({ name: c.name })) }],
-    items: variants.map((c) => ({
-      name: `${name} [${c.name}]`,
-      sku: c.sku,
-      attribute_option_name1: c.name,
-      rate: c.rate,
-      purchase_rate: purchaseRate || 0,
+  const bodyFor = (list) => {
+    const body = {
+      group_name: name,
+      unit: "qty",
+      product_type: "goods",
       item_type: "inventory",
-      account_id: SALES_ACCOUNT,
-      purchase_account_id: PURCHASE_ACCOUNT,
-      inventory_account_id: INVENTORY_ACCOUNT,
-      custom_fields: customFields,
-    })),
+      attribute_name1: attribute,
+      attributes: attributesOf(attribute, list),
+      items: list.map((c) => ({
+        name: `${name} [${c.name}]`,
+        sku: c.sku,
+        attribute_option_name1: c.name,
+        rate: c.rate,
+        purchase_rate: purchaseRate || 0,
+        item_type: "inventory",
+        account_id: SALES_ACCOUNT,
+        purchase_account_id: PURCHASE_ACCOUNT,
+        inventory_account_id: INVENTORY_ACCOUNT,
+        custom_fields: customFields,
+      })),
+    };
+    if (categoryId) body.category_id = String(categoryId);
+    return body;
   };
-  if (categoryId) body.category_id = String(categoryId);
-  const z = await handleZohoInventoryPostRequest(`${ZOHO}/itemgroups?organization_id=${ORG}`, body);
+  // the first variants, as many as fit the attributes limit (at least one)
+  let n = variants.length;
+  while (n > 1 && JSON.stringify(attributesOf(attribute, variants.slice(0, n))).length >= ATTRIBUTES_LIMIT) n--;
+  let z;
+  for (;;) {
+    z = await handleZohoInventoryPostRequest(`${ZOHO}/itemgroups?organization_id=${ORG}`, bodyFor(variants.slice(0, n)));
+    if (z && z.code !== 0 && attributesTooLong(z) && n > 1) { n--; continue; }
+    break;
+  }
   const g = z && (z.item_group || z);
   if (!z || z.code !== 0 || !g || !g.group_id) {
     return { error: (z && (z.message || (z.error && z.error.message))) || "Zoho did not create the product" };
   }
+  const groupId = String(g.group_id);
   const made = Array.isArray(g.items) ? g.items : g.items ? [g.items] : [];
-  const items = variants.map((c) => {
+  const inGroup = variants.slice(0, n);
+  const items = inGroup.map((c) => {
     const it = made.find((x) => String(x.sku) === c.sku) || {};
     return { itemId: it.item_id ? String(it.item_id) : "", sku: c.sku, name: it.name || `${name} [${c.name}]`, variant: c.name, rate: c.rate, categoryId: String(it.category_id || g.category_id || "") };
   });
   const fieldErrors = {};
+  // the rest, one at a time, set up like the group's own (Add variant fixes
+  // their custom fields itself when Zoho drops them)
+  const from = { unit: "qty", purchase_rate: purchaseRate || 0, account_id: SALES_ACCOUNT, purchase_account_id: PURCHASE_ACCOUNT, inventory_account_id: INVENTORY_ACCOUNT, category_id: categoryId ? String(categoryId) : "" };
+  for (const c of variants.slice(n)) {
+    const itemName = `${name} [${c.name}]`;
+    const a = await addZohoGroupItem({ groupId, attribute, variant: c.name, name: itemName, sku: c.sku, from: { ...from, rate: c.rate }, customFields }).catch((e) => ({ error: (e && e.message) || "Zoho did not add the variant" }));
+    if (a.error && !(a.item && a.item.item_id)) {
+      items.push({ itemId: "", sku: c.sku, name: itemName, variant: c.name, rate: c.rate, categoryId: "" });
+      fieldErrors[c.sku] = `not added — ${a.error}`;
+      continue;
+    }
+    items.push({ itemId: String(a.item.item_id), sku: c.sku, name: a.item.name || itemName, variant: c.name, rate: c.rate, categoryId: String(a.item.category_id || "") });
+    if (a.error) fieldErrors[c.sku] = a.error;
+    else if (a.fieldsError) fieldErrors[c.sku] = a.fieldsError;
+  }
   if (customFields.length) {
-    for (const it of items) {
+    // the group create drops the items' custom fields: put them on (the
+    // variants added one by one have them already)
+    for (const it of items.slice(0, inGroup.length)) {
       if (!it.itemId) { fieldErrors[it.sku] = "Zoho did not return this variant"; continue; }
       try {
         const r = await handleZohoInventoryPutRequest(`${ZOHO}/items/${encodeURIComponent(it.itemId)}?organization_id=${ORG}`, { custom_fields: customFields });
