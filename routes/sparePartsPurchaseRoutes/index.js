@@ -2276,7 +2276,8 @@ async function shipBatch(db, req, b, draft) {
           createdAt: now,
           createdBy: by,
           updatedAt: now,
-          history: [hist("created", by, { orderQty: remainder, splitFrom: rec.orderNo, reason: "short shipment" })],
+          // the original line's ordered / shipped quantity and batch (user ask 2026-12-02)
+          history: [hist("created", by, { orderQty: remainder, splitFrom: rec.orderNo, reason: "short shipment", originalOrderQty: rec.orderQty, shippedQty: p.qty, batchNo })],
         });
         set.splitTo = rNo;
         detail.short = remainder;
