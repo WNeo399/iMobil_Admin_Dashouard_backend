@@ -370,6 +370,11 @@ router.get("/orders", VIEW, async (req, res, next) => {
     if (plain.length) statusConds.push({ status: { $in: plain } });
     if (splitRem && statuses.includes("pending")) statusConds.push({ status: "pending", splitFrom: { $in: [null, ""] } });
     if (asked.includes("remainder")) statusConds.push({ status: "pending", splitFrom: { $nin: [null, ""] } });
+    // the other pending lines by age (user ask 2026-12-02): raised more than
+    // 7 days ago, or within the last 7 days
+    const weekAgo = new Date(Date.now() - 7 * 24 * 3600 * 1000);
+    if (asked.includes("pendingOld")) statusConds.push({ status: "pending", splitFrom: { $in: [null, ""] }, createdAt: { $lt: weekAgo } });
+    if (asked.includes("pendingNew")) statusConds.push({ status: "pending", splitFrom: { $in: [null, ""] }, createdAt: { $gte: weekAgo } });
     if (statusConds.length === 1) Object.assign(match, statusConds[0]);
     else if (statusConds.length) match.$and = [{ $or: statusConds }];
     else if (String(q.open) === "1") match.status = { $in: OPEN };
@@ -405,7 +410,7 @@ router.get("/orders", VIEW, async (req, res, next) => {
       // by status, a pending remainder of a short shipment marked apart (r)
       col.aggregate([
         { $match: base },
-        { $group: { _id: { s: "$status", r: { $and: [{ $eq: ["$status", "pending"] }, { $ne: [{ $ifNull: ["$splitFrom", ""] }, ""] }] } }, n: { $sum: 1 } } },
+        { $group: { _id: { s: "$status", r: { $and: [{ $eq: ["$status", "pending"] }, { $ne: [{ $ifNull: ["$splitFrom", ""] }, ""] }] }, old: { $lt: ["$createdAt", weekAgo] } }, n: { $sum: 1 } } },
       ]).toArray(),
       col.aggregate([{ $group: { _id: "$category", ...counts } }]).toArray(),
       // 海运's tabs: its lines by their item's category
@@ -413,9 +418,11 @@ router.get("/orders", VIEW, async (req, res, next) => {
       supplierOptions(db),
     ]);
     // remainder = pending remainders; with splitRemainder they leave "pending"
-    const byStatus = { remainder: 0 };
+    // pendingOld / pendingNew = the non-remainder pending lines by age
+    const byStatus = { remainder: 0, pendingOld: 0, pendingNew: 0 };
     for (const s of statusAgg) {
       if (s._id.r) byStatus.remainder += s.n;
+      else if (s._id.s === "pending") byStatus[s._id.old ? "pendingOld" : "pendingNew"] += s.n;
       if (!(s._id.r && splitRem)) byStatus[s._id.s] = (byStatus[s._id.s] || 0) + s.n;
     }
     const byCategory = {};
@@ -1117,6 +1124,57 @@ router.put("/orders/:id", CREATE, async (req, res, next) => {
     if (Object.keys(changes).length) update.$push = { history: hist("edited", by, changes) };
     await col.updateOne({ _id }, update);
     return res.json({ success: true, changed: Object.keys(changes) });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// ── 空运 ↔ 海运 (user ask 2026-12-02: "allow user to switch between 空运 and
+// 海运") ── A line still waiting to ship moves to the other kind of batch.
+// To 海运: its category becomes 海运 and its own category is kept as
+// itemCategory (海运's tab). Back to 空运: it takes that category again (else
+// its item's). The channels (Special Order, New Product, Warranty) ship by air
+// and stay; a line on a batch (a draft) comes off it first. Either side.
+const FREIGHT_NAME = { sea: "Sea Freight", air: "Air Freight" };
+const FREIGHT_MOVABLE = ["pending", "toConfirm", "ordered", "shortage"];
+async function switchFreight(db, rec, to, by) {
+  const from = lineFreight(rec);
+  if (to === from) return { error: `${rec.orderNo} is already ${FREIGHT_NAME[to]}` };
+  if (!FREIGHT_MOVABLE.includes(rec.status)) return { error: `${rec.orderNo} is ${rec.status} — only a line still waiting to ship can switch` };
+  if (from === "air" && CHANNELS.includes(rec.category)) return { error: `${rec.orderNo} is a ${rec.category} line — it ships by air` };
+  const held = ((await inBatchesFor(db, [String(rec._id)])).get(String(rec._id)) || []).filter((b) => ["draft", "shipped"].includes(b.status));
+  if (held.length) {
+    const where = held.map((b) => b.batchNo || `a draft batch${b.by ? ` (${b.by})` : ""}`).join(", ");
+    return { error: `${rec.orderNo} is on ${where} — take it off that batch first` };
+  }
+  let set;
+  let unset = null;
+  if (to === "sea") set = { category: SEA, itemCategory: CLASSIFICATIONS.includes(rec.category) ? rec.category : "Other" };
+  else {
+    const own = CLASSIFICATIONS.includes(rec.itemCategory) ? rec.itemCategory : (await registerFacts(db, rec.itemId)).category;
+    set = { category: own || "Other" };
+    unset = { itemCategory: "" };
+  }
+  set.updatedAt = new Date();
+  const r = await db.collection(ORDERS).updateOne(
+    { _id: rec._id, status: rec.status, category: rec.category },
+    { $set: set, ...(unset ? { $unset: unset } : {}), $push: { history: hist("freight", by, { from: FREIGHT_NAME[from], to: FREIGHT_NAME[to], category: { from: rec.category, to: set.category } }) } },
+  );
+  if (!r.modifiedCount) return { error: `${rec.orderNo} changed meanwhile — refresh and try again` };
+  return { ok: true, freight: to, category: set.category };
+}
+router.post("/orders/:id/freight", CREATE_OR_SUPPLY, async (req, res, next) => {
+  try {
+    const _id = oid(req.params.id);
+    if (!_id) return bad(res, "invalid id");
+    const to = str(req.body && req.body.freight);
+    if (!FREIGHTS.includes(to)) return bad(res, "freight must be sea or air");
+    const db = await connectToDatabase();
+    const rec = await db.collection(ORDERS).findOne({ _id });
+    if (!rec) return res.status(404).json({ success: false, message: "Order not found" });
+    const out = await switchFreight(db, rec, to, actor(req));
+    if (out.error) return bad(res, out.error);
+    return res.json({ success: true, freight: out.freight, category: out.category });
   } catch (error) {
     next(error);
   }
