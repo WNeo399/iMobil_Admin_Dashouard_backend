@@ -226,7 +226,11 @@ const customerRefOf = (code, name) => {
 const ITEM_BRIEF = { _id: 0, itemId: 1, sku: 1, name: 1, classification: 1, imageId: 1 };
 const itemBrief = (item) => (item ? { itemId: item.itemId, sku: item.sku, name: item.name || "", classification: item.classification || "", suggestedCategory: categoryOfItem(item), imageId: item.imageId || null, imageUrl: imageUrlFromId(item.imageId) } : null);
 // ordered lines before pending ones, oldest first
-const openFirst = (a, b) => (a.status === "ordered" ? 0 : 1) - (b.status === "ordered" ? 0 : 1) || new Date(a.orderedAt || a.createdAt) - new Date(b.orderedAt || b.createdAt);
+// Which waiting line of a SKU ships first (user 2026-12-02): a short-shipment
+// remainder (pending with splitFrom), then ordered lines, then the other
+// pending ones — oldest first within each.
+const shipRank = (r) => (r.status === "pending" && r.splitFrom ? 0 : r.status === "ordered" ? 1 : 2);
+const openFirst = (a, b) => shipRank(a) - shipRank(b) || new Date(a.orderedAt || a.createdAt) - new Date(b.orderedAt || b.createdAt);
 const hasVal = (v) => v !== undefined && v !== null && String(v).trim() !== "";
 const bad = (res, message) => res.status(400).json({ success: false, message });
 
@@ -491,11 +495,12 @@ router.post("/orders/batch-check", BATCH_VIEW, async (req, res, next) => {
     const ids = [...new Set((Array.isArray(req.body && req.body.ids) ? req.body.ids : []).map(String))].slice(0, 500);
     const oids = ids.map(oid).filter(Boolean);
     const db = await connectToDatabase();
-    const recs = oids.length ? await db.collection(ORDERS).find({ _id: { $in: oids } }, { projection: { orderNo: 1, status: 1, batchNo: 1, splitTo: 1 } }).toArray() : [];
+    const recs = oids.length ? await db.collection(ORDERS).find({ _id: { $in: oids } }, { projection: { orderNo: 1, status: 1, batchNo: 1, splitTo: 1, splitFrom: 1, createdAt: 1 } }).toArray() : [];
     const inB = await inBatchesFor(db, ids, str(req.body && req.body.draft));
     const lines = {};
     for (const r of recs) {
-      lines[String(r._id)] = { orderNo: r.orderNo, status: r.status, batchNo: r.batchNo || "", splitTo: r.splitTo || "", inBatches: inB.get(String(r._id)) || [] };
+      // splitFrom / createdAt: a draft saved before 2026-12-02 learns its fill order from these
+      lines[String(r._id)] = { orderNo: r.orderNo, status: r.status, batchNo: r.batchNo || "", splitTo: r.splitTo || "", splitFrom: r.splitFrom || "", createdAt: r.createdAt || null, inBatches: inB.get(String(r._id)) || [] };
     }
     return res.json({ success: true, lines });
   } catch (error) {
@@ -563,8 +568,9 @@ async function customerCodeLookup(db, code, { openOnes, elsewhere }) {
   return { match: null, hadWaiting: rows.length > 0, customer: { code, tag: customerTagOf(name), name }, item: itemBrief(item) };
 }
 
-// Scan-to-batch: the OLDEST waiting line for a SKU (ordered before pending;
-// iMobile's own lines before ones raised for a customer such as OSCAR),
+// Scan-to-batch: the first waiting line for a SKU (openFirst: a short-shipment
+// remainder, then ordered, then pending, each oldest first; iMobile's own
+// lines before ones raised for a customer such as OSCAR),
 // skipping ids already on the batch being built, so scanning the same SKU
 // again walks to its next order. ?freight=sea|air (the batch's kind): only
 // lines of that kind match; when the SKU waits only on the other kind the
@@ -1924,6 +1930,9 @@ async function draftPayload(db, b, freight) {
       status: rec.status,
       supplier: p.supplier || rec.supplier || "",
       orderedAt: rec.orderedAt || null,
+      // the form's fill order: a short-shipment remainder first, then by age (2026-12-02)
+      createdAt: rec.createdAt || null,
+      ...(rec.splitFrom ? { splitFrom: rec.splitFrom } : {}),
       orderQty: rec.orderQty,
       qty: p.qty,
       unitPrice: p.price != null ? round2(p.price) : rec.unitPrice != null ? rec.unitPrice : rec.quotedPrice != null ? rec.quotedPrice : null,
