@@ -424,7 +424,7 @@ router.get("/", VIEW, async (req, res, next) => {
         parts: BRANDS[b].parts.map((p) => ({
           key: p.key, label: p.label, classification: p.classification, subClassification: p.subClassification,
           // which formula prices it (a "Service Pack" quality switches the dialog to that one)
-          priceFamily: priceRuleFamily({ classification: p.classification }),
+          priceFamily: priceRuleFamily({ classification: p.classification, subClassification: p.subClassification }),
         })),
       })),
       qualities: await qualityOptions(db),

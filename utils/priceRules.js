@@ -12,6 +12,8 @@
 //   Accessories that would be "Others" (user 2026-10-20: the WholeSale
 //   change is for spare parts only) keep the earlier rule:
 //     WholeSale cost×1.15 (no +2) · SVIP (cost+2)×1.20 · VIP ×1.25 · Platinum ×1.30
+//   SIM trays (user 2026-12-02): a flat $2 on all four lists, whatever the
+//     cost — judged even when the item has no cost price.
 
 // Rates that mean "not really priced yet" — they render but are never
 // evaluated against the rule (the Missing Price tile owns them).
@@ -26,7 +28,18 @@ const r2 = (v) => Math.round(v * 100) / 100;
 // (its register scope, or an accessory Classification) that falls to
 // "other" is "accessory" — the same rule as before 2026-10-20.
 const ACCESSORY_CLASSES = ["accessory", "accessory special offer"];
+// A SIM tray: Zoho's Sub-Classification "SIM Tray", or a Small Parts item
+// whose name says SIM (card) tray — one filed under another sub-class (a
+// Pixel 9A tray sits under Front Camera) — but never the eject tool.
+const SIM_TRAY_NAME = /\bsim\s*(card\s*)?tray\b/i;
+const NOT_SIM_TRAY = /\btool\b|eject/i;
+function isSimTray(row) {
+  if (String(row.subClassification || "").trim().toLowerCase() === "sim tray") return true;
+  const n = String(row.name || "");
+  return String(row.classification || "").trim().toLowerCase() === "small parts" && SIM_TRAY_NAME.test(n) && !NOT_SIM_TRAY.test(n);
+}
 function priceRuleFamily(row) {
+  if (isSimTray(row)) return "sim-tray";
   const family = partFamily(row);
   if (family !== "other") return family;
   const accessory = row.scope === "accessory" || ACCESSORY_CLASSES.includes(String(row.classification || "").toLowerCase());
@@ -52,28 +65,33 @@ function partFamily(row) {
 }
 
 // The formula as data — per family and price list, [added to the cost,
-// multiplier]. New Products' create dialog gets this table and prices a
-// typed cost with it, so the page and the checks here never differ.
+// multiplier], or `fixed` prices that don't depend on the cost (SIM trays).
+// New Products' create dialog gets this table and prices a typed cost with
+// it, so the page and the checks here never differ.
 const PRICE_FORMULAS = {
   "service-pack": { label: "Service pack", wholesale: [2, 1.1], svip: [2, 1.15], vip: [2, 1.2], platinum: [2, 1.25] },
   "major-part": { label: "Screen / housing / battery / back cover", wholesale: [2, 1.1], svip: [2, 1.2], vip: [2, 1.25], platinum: [2, 1.3] },
   other: { label: "Other parts", wholesale: [2, 1.15], svip: [2, 1.2], vip: [2, 1.25], platinum: [2, 1.3] },
   accessory: { label: "Accessories", wholesale: [0, 1.15], svip: [2, 1.2], vip: [2, 1.25], platinum: [2, 1.3] },
+  "sim-tray": { label: "SIM tray", fixed: { wholesale: 2, svip: 2, vip: 2, platinum: 2 } },
 };
 
 function expectedPrices(cost, family) {
   const f = PRICE_FORMULAS[family] || PRICE_FORMULAS.other;
+  if (f.fixed) return { ...f.fixed };
   const at = ([add, times]) => r2((cost + add) * times);
   return { wholesale: at(f.wholesale), svip: at(f.svip), vip: at(f.vip), platinum: at(f.platinum) };
 }
 
 // Evaluate one row: { rule, expected, broken }. Only rates that actually
 // exist (and aren't placeholders) are judged — a missing rate is the
-// Missing Price tile's business, not a rule breach. No cost → no verdict.
+// Missing Price tile's business, not a rule breach. No cost → no verdict,
+// except for a family with fixed prices (SIM trays), which needs no cost.
 function evaluatePriceRule(row) {
   const cost = Number(row.purchasePrice);
-  if (!(cost > 0)) return { rule: null, expected: null, broken: false };
   const rule = priceRuleFamily(row);
+  const fixed = !!(PRICE_FORMULAS[rule] && PRICE_FORMULAS[rule].fixed);
+  if (!(cost > 0) && !fixed) return { rule: null, expected: null, broken: false };
   const expected = expectedPrices(cost, rule);
   const actual = {
     wholesale: row.priceWholesale,

@@ -361,6 +361,8 @@ async function main() {
       name: a["Item Name"] || d.name,
       category: product && product.category ? product.category.name : null,
       classification,
+      // SIM trays have their own flat $2 rule (2026-12-02)
+      subClassification: cf.subClassification,
       quality: cf.quality,
       purchasePrice: purchase,
       priceWholesale: pr.wholesale,
