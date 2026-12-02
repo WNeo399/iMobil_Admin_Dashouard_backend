@@ -353,15 +353,33 @@ router.get("/orders", VIEW, async (req, res, next) => {
       base.$or = [{ sku: rx }, { productName: rx }, { orderNo: rx }, { supplier: rx }, { tracking: rx }, { batchNo: rx }, { note: rx }, { requestedFor: rx }];
     }
     const match = { ...base };
-    const statuses = str(q.status).split(",").map((s) => s.trim()).filter((s) => STATUSES.includes(s));
-    if (statuses.length) match.status = { $in: statuses };
+    // "remainder" (user ask 2026-12-02) = a PENDING line split off a short
+    // shipment (splitFrom = the original SP no). With splitRemainder=1 (the
+    // Purchase Order page) "pending" means the other pending lines, and the
+    // counts show the two apart; without it "pending" is every pending line,
+    // as the other pages (Order Batches, the Batches picker) expect.
+    const splitRem = String(q.splitRemainder) === "1";
+    const asked = str(q.status).split(",").map((s) => s.trim()).filter(Boolean);
+    const statuses = asked.filter((s) => STATUSES.includes(s));
+    const statusConds = [];
+    const plain = statuses.filter((s) => !(s === "pending" && splitRem));
+    if (plain.length) statusConds.push({ status: { $in: plain } });
+    if (splitRem && statuses.includes("pending")) statusConds.push({ status: "pending", splitFrom: { $in: [null, ""] } });
+    if (asked.includes("remainder")) statusConds.push({ status: "pending", splitFrom: { $nin: [null, ""] } });
+    if (statusConds.length === 1) Object.assign(match, statusConds[0]);
+    else if (statusConds.length) match.$and = [{ $or: statusConds }];
     else if (String(q.open) === "1") match.status = { $in: OPEN };
     const dir = String(q.sort) === "oldest" ? 1 : -1;
 
     const db = await connectToDatabase();
     const col = db.collection(ORDERS);
     await fillSeaCategories(db);
-    const counts = { total: { $sum: 1 }, open: { $sum: { $cond: [{ $in: ["$status", OPEN] }, 1, 0] } }, pending: { $sum: { $cond: [{ $eq: ["$status", "pending"] }, 1, 0] } } };
+    // the tree's red count = pending lines; with splitRemainder, without the
+    // short-shipment remainders (they have their own card, 2026-12-02)
+    const isPending = splitRem
+      ? { $and: [{ $eq: ["$status", "pending"] }, { $eq: [{ $ifNull: ["$splitFrom", ""] }, ""] }] }
+      : { $eq: ["$status", "pending"] };
+    const counts = { total: { $sum: 1 }, open: { $sum: { $cond: [{ $in: ["$status", OPEN] }, 1, 0] } }, pending: { $sum: { $cond: [isPending, 1, 0] } } };
     // Urgent PENDING lines first (user ask 2026-10-29; since 2026-11-24 only
     // pending ones — an urgent line already ordered or shipped sorts by its
     // date like the rest), then by date; the received list stays
@@ -380,14 +398,22 @@ router.get("/orders", VIEW, async (req, res, next) => {
     const [rows, total, statusAgg, catAgg, seaAgg, suppliers] = await Promise.all([
       pageRows,
       col.countDocuments(match),
-      col.aggregate([{ $match: base }, { $group: { _id: "$status", n: { $sum: 1 } } }]).toArray(),
+      // by status, a pending remainder of a short shipment marked apart (r)
+      col.aggregate([
+        { $match: base },
+        { $group: { _id: { s: "$status", r: { $and: [{ $eq: ["$status", "pending"] }, { $ne: [{ $ifNull: ["$splitFrom", ""] }, ""] }] } }, n: { $sum: 1 } } },
+      ]).toArray(),
       col.aggregate([{ $group: { _id: "$category", ...counts } }]).toArray(),
       // 海运's tabs: its lines by their item's category
       col.aggregate([{ $match: { category: SEA } }, { $group: { _id: "$itemCategory", ...counts } }]).toArray(),
       supplierOptions(db),
     ]);
-    const byStatus = {};
-    for (const s of statusAgg) byStatus[s._id] = s.n;
+    // remainder = pending remainders; with splitRemainder they leave "pending"
+    const byStatus = { remainder: 0 };
+    for (const s of statusAgg) {
+      if (s._id.r) byStatus.remainder += s.n;
+      if (!(s._id.r && splitRem)) byStatus[s._id.s] = (byStatus[s._id.s] || 0) + s.n;
+    }
     const byCategory = {};
     for (const c of catAgg) byCategory[c._id || ""] = { total: c.total, open: c.open, pending: c.pending };
     const bySeaCategory = {};
