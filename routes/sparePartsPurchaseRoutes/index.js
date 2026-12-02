@@ -1784,10 +1784,16 @@ router.post("/byItemIds", VIEW, async (req, res, next) => {
     // The same, for the 海运 (sea freight) lines only — 空运 (air) is the rest.
     const isSea = { $eq: ["$category", "海运"] };
     const seaIf = (status, field) => ({ $sum: { $cond: [{ $and: [{ $eq: ["$status", status] }, isSea] }, { $ifNull: [field, 0] }, 0] } });
+    // The pending lines apart (user ask 2026-12-02, as on the Purchase Order
+    // page): a short-shipment remainder, else overdue (raised more than 7 days
+    // ago), else new. "pending" stays the total of the three.
+    const weekAgo = new Date(Date.now() - 7 * 24 * 3600 * 1000);
+    const kindIf = (kind, sea) => ({ $sum: { $cond: [{ $and: [{ $eq: ["$_kind", kind] }, ...(sea ? [isSea] : [])] }, { $ifNull: ["$orderQty", 0] }, 0] } });
     const rows = await db
       .collection(ORDERS)
       .aggregate([
         { $match: { itemId: { $in: ids }, status: { $in: OPEN } } },
+        { $addFields: { _kind: { $cond: [{ $eq: ["$status", "pending"] }, { $cond: [{ $ne: [{ $ifNull: ["$splitFrom", ""] }, ""] }, "remainder", { $cond: [{ $lt: ["$createdAt", weekAgo] }, "overdue", "new"] }] }, null] } } },
         {
           $group: {
             _id: "$itemId",
@@ -1803,16 +1809,20 @@ router.post("/byItemIds", VIEW, async (req, res, next) => {
             seaOrdered: seaIf("ordered", "$orderQty"),
             seaShipped: seaIf("shipped", "$shippedQty"),
             seaShortage: seaIf("shortage", "$orderQty"),
+            overdue: kindIf("overdue"),
+            remainder: kindIf("remainder"),
+            seaOverdue: kindIf("overdue", true),
+            seaRemainder: kindIf("remainder", true),
             trackings: { $addToSet: "$tracking" },
             count: { $sum: 1 },
             // the pending lines themselves — the dashboard edits one inline
-            pendingLines: { $push: { $cond: [{ $eq: ["$status", "pending"] }, { id: { $toString: "$_id" }, orderQty: "$orderQty", sea: isSea }, null] } },
+            pendingLines: { $push: { $cond: [{ $eq: ["$status", "pending"] }, { id: { $toString: "$_id" }, orderQty: "$orderQty", sea: isSea, kind: "$_kind" }, null] } },
           },
         },
       ])
       .toArray();
     const data = {};
-    const STAGES = ["pending", "toConfirm", "ordered", "shipped", "shortage"];
+    const STAGES = ["pending", "toConfirm", "ordered", "shipped", "shortage", "overdue", "remainder"];
     const cap = (k) => k[0].toUpperCase() + k.slice(1);
     for (const r of rows) {
       const sea = Object.fromEntries(STAGES.map((k) => [k, r["sea" + cap(k)] || 0]));
@@ -1825,6 +1835,9 @@ router.post("/byItemIds", VIEW, async (req, res, next) => {
         ordered: r.ordered || 0,
         shipped: r.shipped || 0,
         shortage: r.shortage || 0,
+        // parts of pending (2026-12-02): overdue, remainder — the rest of pending is new
+        overdue: r.overdue || 0,
+        remainder: r.remainder || 0,
         count: r.count || 0,
         trackings: (r.trackings || []).map((t) => str(t)).filter(Boolean),
         pendingLines: (r.pendingLines || []).filter(Boolean),
