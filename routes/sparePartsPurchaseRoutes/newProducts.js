@@ -240,6 +240,16 @@ function modelKey(s) {
     .replace(/[^a-z0-9()]+/g, "");
 }
 
+// The network a model name says it is ("4g", "5g", "4g,5g"), or "" when it
+// names none. Two names that each say one and differ are two phones, even
+// when their modelKey is the same (user 2026-12-08: "OPPO A3X 5G" was
+// refused as "OPPO A3X 4G is already listed").
+function networkOf(s) {
+  const m = String(s || "").toLowerCase().match(/\b[45]g\b/g);
+  return m ? [...new Set(m)].sort().join(",") : "";
+}
+const otherNetwork = (a, b) => { const x = networkOf(a), y = networkOf(b); return !!x && !!y && x !== y; };
+
 // The keys a model is matched by: its name, Compatible Model and aliases.
 function modelKeysOf(m) {
   return [...new Set([m.model, m.compatibleModel, ...(m.aliases || [])].map(modelKey).filter(Boolean))];
@@ -584,13 +594,16 @@ router.post("/models", CREATE, async (req, res, next) => {
     // already listed: the same name once brand words, 4G/5G, case and punctuation
     // are set aside — unless both carry model codes and none are shared: the
     // A15 4G (A155) and A15 5G (A156) are two phones with their own parts
-    // (2026-10-20, Samsung's selling models brought in)
+    // (2026-10-20, Samsung's selling models brought in) — or the two names
+    // each say a different network: "A3X 5G" next to "A3X 4G" (2026-12-08).
+    // "A15" against "A15 5G" is still the same phone.
     const key = modelKey(doc.model);
     const codesOf = (m) => (m.codes || []).map((c) => String(c).trim().toUpperCase()).filter(Boolean);
     const mine = codesOf(doc);
     const listed = await db.collection(MODELS).find({ brand: doc.brand, active: { $ne: false } }, { projection: { model: 1, codes: 1 } }).toArray();
     const dup = listed.find((m) => {
       if (modelKey(m.model) !== key) return false;
+      if (otherNetwork(m.model, doc.model)) return false;
       const theirs = codesOf(m);
       return !mine.length || !theirs.length || theirs.some((c) => mine.includes(c));
     });
@@ -649,7 +662,16 @@ router.get("/model-options", CREATE, async (req, res, next) => {
     if (!series) return res.json({ success: true, options: [] });
     const db = await connectToDatabase();
     const onPage = await db.collection(MODELS).find({ brand, active: { $ne: false } }, { projection: { model: 1, compatibleModel: 1, aliases: 1 } }).toArray();
-    const listed = new Set(onPage.flatMap(modelKeysOf));
+    // key → the names on the page with it; a phone is on the page already
+    // unless every one of them says another network than it does (4G / 5G)
+    const listedNames = new Map();
+    for (const m of onPage) {
+      for (const n of [m.model, m.compatibleModel, ...(m.aliases || [])]) {
+        const k = modelKey(n);
+        if (k) listedNames.set(k, [...(listedNames.get(k) || []), n]);
+      }
+    }
+    const isListed = (name, key) => (listedNames.get(key) || []).some((n) => !otherNetwork(n, name));
     // the Zoho Device Series the page's series stands for: itself, or
     // (Motorola) the rule's series of the page's models in it ("G" → "Moto G Series")
     let zohoSeries = [series];
@@ -673,7 +695,7 @@ router.get("/model-options", CREATE, async (req, res, next) => {
       for (const cm of it.compatibleModels || []) {
         const name = str(cm);
         const key = modelKey(name);
-        if (!name || !key || listed.has(key)) continue;
+        if (!name || !key || isListed(name, key)) continue;
         const o = byKey.get(key) || { spellings: new Map(), series: new Map(), categories: new Map(), items: 0, have: [] };
         o.spellings.set(name, (o.spellings.get(name) || 0) + 1);
         for (const s of itemSeries) o.series.set(s, (o.series.get(s) || 0) + 1);
