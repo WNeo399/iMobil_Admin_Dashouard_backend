@@ -34,6 +34,15 @@
 // Refusals carry a `code` (BAD_API_KEY, NOT_A_CUSTOMER, DISABLED, ...); only
 // that server calls these, never the dashboard's axios client.
 //
+// Shared stock links (2026-12-14) — a staff-made link (Stock Chat → Shared
+// stock links) a colleague's AI assistant reads; the token is the key, dead
+// once staff turn the link off or make a new one:
+//
+//   GET  /stock-chat/feed/:token[?format=json|csv|text]   the live stock, unit
+//        by unit (IMEI / serial, model, storage, grade, colour, iMobile or
+//        Exyon) + a summary per Model + Storage + Grade + Colour. No prices,
+//        no costs (utils/stockChat.js feedStock).
+//
 // The AI never touches the database. It gets three fixed tools over the
 // customer-safe stock view in utils/stockChat.js (model / storage / grade /
 // colour / quantity / listed price — nothing else), and the rows shown to
@@ -102,6 +111,88 @@ async function usedToday(db, customerId) {
 }
 
 const NOT_ACTIVE = "This link isn't active. Please message us on WhatsApp for a new one.";
+
+// ── GET /stock-chat/feed/:token — shared stock link ─────────────────
+const feedLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 30,
+  keyGenerator: tokenKey,
+  standardHeaders: true,
+  legacyHeaders: false,
+  validate: false,
+  message: { success: false, message: "Too many requests — please wait a minute." },
+});
+const FEED_NOTE =
+  "Live refurbished-device stock of iMobile (Melbourne), refreshed about every 5 minutes. " +
+  "One row per unit that is In Stock at iMobile or at Exyon (our warehouse partner). Units Exyon has already sold " +
+  "or is picking are left out. Units assigned to Exyon but not counted in there yet are marked " +
+  "(exyonReceived false / \"Exyon (not received yet)\"). " +
+  "Grades: A+ 100% Battery, A, B, C, D (Exyon's grade for units at Exyon); empty = ungraded. " +
+  "heldByChatOrders = units of that row reserved by open customer chat orders. No prices.";
+const melTime = (d) => new Date(d).toLocaleString("en-AU", { timeZone: "Australia/Melbourne", day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
+const csvCell = (v) => {
+  const s = String(v == null ? "" : v);
+  return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+};
+const feedLocation = (u) => (u.location === "Exyon" && u.exyonReceived === false ? "Exyon (not received yet)" : u.location);
+
+router.get("/feed/:token", feedLimiter, async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  res.set("X-Robots-Tag", "noindex, nofollow");
+  try {
+    const token = String(req.params.token || "");
+    if (!TOKEN_RE.test(token)) return res.status(404).json({ success: false, message: "This link isn't active." });
+    const db = await connectToDatabase();
+    const link = await db.collection(SC.FEED_LINKS).findOne({ token, enabled: true });
+    if (!link) return res.status(404).json({ success: false, message: "This link isn't active." });
+    const f = await SC.feedStock();
+    db.collection(SC.FEED_LINKS)
+      .updateOne({ _id: link._id }, { $set: { lastUsedAt: new Date() }, $inc: { uses: 1 } })
+      .catch((e) => console.error("Stock feed use count error:", e.message));
+    const format = String(req.query.format || "json").toLowerCase();
+    const units = f.units.map((u) => {
+      // the register keys cellular iPads by serial: show a 15-digit code as the IMEI, anything else as the serial
+      const isImei = /^\d{15}$/.test(u.imei);
+      return { imei: isImei ? u.imei : "", serial: u.serial || (isImei ? "" : u.imei), model: u.model, storage: u.storage, grade: u.grade, color: u.color, location: u.location, exyonReceived: u.location === "Exyon" ? u.exyonReceived : undefined };
+    });
+    const warning = f.exyonOk ? null : "Exyon's system could not be checked just now — some units listed at Exyon may already be sold there.";
+    if (format === "csv") {
+      const head = ["IMEI", "Serial", "Model", "Storage", "Grade", "Colour", "Location"];
+      const lines = [head.join(",")].concat(units.map((u) => [u.imei, u.serial, u.model, u.storage, u.grade, u.color, feedLocation(u)].map(csvCell).join(",")));
+      res.type("text/csv; charset=utf-8");
+      return res.send(lines.join("\n") + "\n");
+    }
+    if (format === "text" || format === "txt" || format === "md") {
+      const out = [
+        `iMobile refurbished stock — as of ${melTime(f.at)} (Melbourne time)`,
+        `In stock: ${f.totals.units} units — iMobile ${f.totals.iMobile}, Exyon ${f.totals.exyon}`,
+        FEED_NOTE,
+      ];
+      if (warning) out.push(`WARNING: ${warning}`);
+      out.push("", "SUMMARY: Model | Storage | Grade | Colour | iMobile | Exyon | Total | Held by chat orders");
+      for (const r of f.summary) out.push([r.model, r.storage, r.grade || "Ungraded", r.color, r.iMobile, r.exyon, r.total, r.heldByChatOrders].join(" | "));
+      out.push("", "UNITS: IMEI | Serial | Model | Storage | Grade | Colour | Location");
+      for (const u of units) out.push([u.imei || "-", u.serial || "-", u.model, u.storage, u.grade || "Ungraded", u.color, feedLocation(u)].join(" | "));
+      res.type("text/plain; charset=utf-8");
+      return res.send(out.join("\n") + "\n");
+    }
+    return res.json({
+      success: true,
+      title: "iMobile refurbished stock",
+      asOf: f.at,
+      asOfMelbourne: melTime(f.at),
+      note: FEED_NOTE,
+      warning,
+      totals: f.totals,
+      summary: f.summary,
+      units,
+      formats: { csv: "?format=csv", text: "?format=text" },
+    });
+  } catch (e) {
+    console.error("Stock feed error:", e);
+    return res.status(500).json({ success: false, message: "Something went wrong — please try again." });
+  }
+});
 
 // ── GET /stock-chat/:token ──────────────────────────────────────────
 router.get("/:token", readLimiter, async (req, res) => {

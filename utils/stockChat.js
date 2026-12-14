@@ -19,6 +19,11 @@
 //     or grade on a price row covers every storage / grade; a grade group is
 //     priced at its own grade, A+ 100% Battery at A+), else no price
 //     ("Contact us");
+//   (Shared stock links, 2026-12-14: staff-made links for a colleague's AI
+//   assistant read the same snapshot device by device — IMEI / serial and
+//   iMobile / Exyon included, by the user's choice — through feedStock()
+//   below. That list is kept OFF the snapshot object, in a WeakMap, so the
+//   customer views built from the snapshot can never carry it.)
 //   · minus what open chat orders hold (2026-11-25, utils/stockChatOrders):
 //     a pending order for its hold time, a confirmed one until it's
 //     completed or cancelled — so two customers can't order the last unit.
@@ -35,6 +40,7 @@ const PRICES = "refurb_stock_chat_prices";
 const SETTINGS = "refurb_stock_chat_settings";
 const LOG = "refurb_stock_chat_log";
 const ORDERS = "refurb_chat_orders"; // chat orders (CO-), utils/stockChatOrders.js
+const FEED_LINKS = "refurb_stock_feed_links"; // shared stock links (2026-12-14)
 const DEVICES = "refurb_devices";
 
 const LOCATION_IMOBILE = "iMobile";
@@ -272,12 +278,26 @@ async function buildSnapshot() {
   });
   let gradedByExyon = 0; // shown units graded by Exyon (staff preview)
   const groups = new Map();
+  const unitList = []; // one row per unit, for the shared stock links only
   for (const d of available) {
     const grade = unitChatGrade(d, latest);
-    if (latest && d.location === LOCATION_EXYON) {
+    const atExyon = d.location === LOCATION_EXYON;
+    let exyonReceived = null; // unknown (Exyon not checked) / not at Exyon
+    if (latest && atExyon) {
       const row = exyonRowOf(latest, deviceCodes(d));
       if (row && exyonGradeOf(row.product)) gradedByExyon += 1;
+      exyonReceived = exyonStateOf(row) === "in-stock";
     }
+    unitList.push({
+      imei: clean(d.imei),
+      serial: clean(d.serialNumber),
+      model: clean(d.model),
+      storage: clean(d.storage),
+      grade,
+      color: clean(d.color),
+      location: atExyon ? "Exyon" : "iMobile",
+      exyonReceived,
+    });
     const key = [modelKey(d.model), storageKey(d.storage), gradeKey(grade), colorKey(d.color)].join("|");
     let g = groups.get(key);
     if (!g) {
@@ -304,7 +324,7 @@ async function buildSnapshot() {
       a.grade.localeCompare(b.grade) ||
       a.color.localeCompare(b.color),
   );
-  return {
+  const snapshot = {
     at: new Date(),
     groups: list,
     units: available.length,
@@ -314,7 +334,12 @@ async function buildSnapshot() {
     exyonOk,
     exyonError,
   };
+  snapUnits.set(snapshot, unitList);
+  return snapshot;
 }
+
+// snapshot → its unit list (see the header: never ON the snapshot)
+const snapUnits = new WeakMap();
 
 // maxAgeMs: a tighter limit than the usual 5 min (an order checks stock no
 // older than a minute)
@@ -466,12 +491,69 @@ async function pricedStock({ fresh = false, maxAgeMs = null, excludeOrderId = nu
   };
 }
 
+// ── shared stock links (2026-12-14) ─────────────────────────────────
+// The whole sellable stock, unit by unit, for a staff-made link a
+// colleague's AI assistant reads (routes/stockChatPublicRoutes, GET
+// /stock-chat/feed/:token). Same snapshot as the chat — In Stock at iMobile
+// or Assigned To Exyon, minus what Exyon has sold / is picking, the chat's
+// grade — but with every unit's IMEI / serial and where it is (user's
+// choice), and NO prices or costs. Hidden models are included (internal
+// use); chat-order holds are reported per row, not taken off.
+const sortKey = (u) => [modelKey(u.model), storageKey(u.storage), gradeKey(u.grade), colorKey(u.color)];
+function byUnitOrder(a, b) {
+  const ka = sortKey(a);
+  const kb = sortKey(b);
+  for (let i = 0; i < ka.length; i++) {
+    const c = ka[i].localeCompare(kb[i], "en", { numeric: true, sensitivity: "base" });
+    if (c) return c;
+  }
+  return 0;
+}
+
+async function feedStock({ fresh = false } = {}) {
+  const db = await connectToDatabase();
+  const [snap, held] = await Promise.all([stockSnapshot({ fresh }), orderHolds(db)]);
+  const units = (snapUnits.get(snap) || []).slice().sort(
+    (a, b) => byUnitOrder(a, b) || a.location.localeCompare(b.location) || (a.imei || a.serial).localeCompare(b.imei || b.serial),
+  );
+  const heldBy = new Map(); // unitKey → units held by open chat orders (priced + Contact us)
+  for (const [k, qty] of held) {
+    const key = k.slice(0, k.lastIndexOf("#"));
+    heldBy.set(key, (heldBy.get(key) || 0) + qty);
+  }
+  const rows = new Map();
+  for (const u of units) {
+    const k = unitKey(u);
+    let r = rows.get(k);
+    if (!r) {
+      r = { model: u.model, storage: u.storage, grade: u.grade, color: u.color, iMobile: 0, exyon: 0, total: 0, heldByChatOrders: heldBy.get(k) || 0 };
+      rows.set(k, r);
+    }
+    if (u.location === "Exyon") r.exyon += 1;
+    else r.iMobile += 1;
+    r.total += 1;
+  }
+  for (const r of rows.values()) r.heldByChatOrders = Math.min(r.heldByChatOrders, r.total);
+  return {
+    at: snap.at,
+    exyonOk: snap.exyonOk,
+    totals: {
+      units: units.length,
+      iMobile: units.filter((u) => u.location === "iMobile").length,
+      exyon: units.filter((u) => u.location === "Exyon").length,
+    },
+    summary: [...rows.values()],
+    units,
+  };
+}
+
 module.exports = {
   CUSTOMERS,
   PRICES,
   SETTINGS,
   LOG,
   ORDERS,
+  FEED_LINKS,
   DEFAULT_SETTINGS,
   clean,
   modelKey,
@@ -494,4 +576,5 @@ module.exports = {
   stockSnapshot,
   pricedStock,
   priceFor,
+  feedStock,
 };

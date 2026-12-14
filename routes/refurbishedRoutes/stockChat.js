@@ -16,6 +16,16 @@
 //   GET    /refurbished/stock-chat/settings · PUT     price note, daily limit, hidden models, HKD / CNY → AUD, order hold hours
 //   GET    /refurbished/stock-chat/preview?fresh=1        exactly what customers see
 //
+// Shared stock links (2026-12-14): a private link to the live stock, unit by
+// unit with IMEI / serial and iMobile / Exyon, for a colleague's AI assistant
+// (public side: GET /stock-chat/feed/:token, routes/stockChatPublicRoutes).
+//
+//   GET    /refurbished/stock-chat/feed-links                 the links + their use
+//   POST   /refurbished/stock-chat/feed-links                 { name, note, enabled }
+//   PUT    /refurbished/stock-chat/feed-links/:id             same fields
+//   POST   /refurbished/stock-chat/feed-links/:id/new-link    new token (the old link dies)
+//   DELETE /refurbished/stock-chat/feed-links/:id
+//
 // All of it needs refurb:stockchat:manage (Admin's wildcard for now).
 
 var express = require("express");
@@ -41,6 +51,7 @@ async function ensureIndexes(db) {
     db.collection(SC.PRICES).createIndex({ modelKey: 1, storageKey: 1, gradeKey: 1 }, { unique: true }),
     db.collection(SC.LOG).createIndex({ customerId: 1, at: -1 }),
     db.collection(SC.LOG).createIndex({ customerId: 1, day: 1 }),
+    db.collection(SC.FEED_LINKS).createIndex({ token: 1 }, { unique: true }),
   ]);
   indexed = true;
 }
@@ -399,6 +410,112 @@ router.put("/settings", MANAGE, async (req, res) => {
   } catch (e) {
     console.error("Stock chat save settings error:", e);
     return res.status(500).json({ success: false, message: "Failed to save the settings" });
+  }
+});
+
+// ── shared stock links ──────────────────────────────────────────────
+// Where the links point: the backend's public address (the feed is served
+// by the backend, not the dashboard page).
+const FEED_BASE = () =>
+  String(process.env.STOCK_FEED_BASE_URL || "https://imbadmin-back.up.railway.app").replace(/\/+$/, "");
+const withUrl = (l) => ({ ...l, url: `${FEED_BASE()}/stock-chat/feed/${l.token}` });
+
+function feedLinkFields(body) {
+  const b = body || {};
+  const out = {};
+  if (b.name !== undefined) out.name = SC.clean(b.name).slice(0, 80);
+  if (b.note !== undefined) out.note = SC.clean(b.note).slice(0, 300);
+  if (b.enabled !== undefined) out.enabled = b.enabled === true || b.enabled === "true";
+  return out;
+}
+
+router.get("/feed-links", MANAGE, async (req, res) => {
+  try {
+    const d = await db();
+    const links = await d.collection(SC.FEED_LINKS).find({}).sort({ createdAt: -1 }).toArray();
+    return res.json({ success: true, links: links.map(withUrl) });
+  } catch (e) {
+    console.error("Stock feed links error:", e);
+    return res.status(500).json({ success: false, message: "Failed to load the links" });
+  }
+});
+
+router.post("/feed-links", MANAGE, async (req, res) => {
+  try {
+    const f = feedLinkFields(req.body);
+    if (!f.name) return res.status(400).json({ success: false, message: "Enter who the link is for" });
+    const d = await db();
+    const now = new Date();
+    const doc = {
+      name: f.name,
+      note: f.note || "",
+      enabled: f.enabled !== false,
+      token: SC.newToken(),
+      tokenAt: now,
+      uses: 0,
+      lastUsedAt: null,
+      createdAt: now,
+      createdBy: actor(req),
+      updatedAt: now,
+      updatedBy: actor(req),
+    };
+    const r = await d.collection(SC.FEED_LINKS).insertOne(doc);
+    return res.json({ success: true, link: withUrl({ ...doc, _id: r.insertedId }) });
+  } catch (e) {
+    console.error("Stock feed add link error:", e);
+    return res.status(500).json({ success: false, message: "Failed to make the link" });
+  }
+});
+
+router.put("/feed-links/:id", MANAGE, async (req, res) => {
+  try {
+    if (badId(req.params.id)) return res.status(400).json({ success: false, message: "Bad id" });
+    const f = feedLinkFields(req.body);
+    if (f.name !== undefined && !f.name) return res.status(400).json({ success: false, message: "Enter who the link is for" });
+    const d = await db();
+    const r = await d.collection(SC.FEED_LINKS).findOneAndUpdate(
+      { _id: new ObjectId(req.params.id) },
+      { $set: { ...f, updatedAt: new Date(), updatedBy: actor(req) } },
+      { returnDocument: "after" },
+    );
+    const doc = r && r.value !== undefined ? r.value : r;
+    if (!doc) return res.status(404).json({ success: false, message: "Link not found" });
+    return res.json({ success: true, link: withUrl(doc) });
+  } catch (e) {
+    console.error("Stock feed edit link error:", e);
+    return res.status(500).json({ success: false, message: "Failed to save the link" });
+  }
+});
+
+router.post("/feed-links/:id/new-link", MANAGE, async (req, res) => {
+  try {
+    if (badId(req.params.id)) return res.status(400).json({ success: false, message: "Bad id" });
+    const d = await db();
+    const now = new Date();
+    const r = await d.collection(SC.FEED_LINKS).findOneAndUpdate(
+      { _id: new ObjectId(req.params.id) },
+      { $set: { token: SC.newToken(), tokenAt: now, updatedAt: now, updatedBy: actor(req) } },
+      { returnDocument: "after" },
+    );
+    const doc = r && r.value !== undefined ? r.value : r;
+    if (!doc) return res.status(404).json({ success: false, message: "Link not found" });
+    return res.json({ success: true, link: withUrl(doc) });
+  } catch (e) {
+    console.error("Stock feed new link error:", e);
+    return res.status(500).json({ success: false, message: "Failed to make a new link" });
+  }
+});
+
+router.delete("/feed-links/:id", MANAGE, async (req, res) => {
+  try {
+    if (badId(req.params.id)) return res.status(400).json({ success: false, message: "Bad id" });
+    const d = await db();
+    const r = await d.collection(SC.FEED_LINKS).deleteOne({ _id: new ObjectId(req.params.id) });
+    if (!r.deletedCount) return res.status(404).json({ success: false, message: "Link not found" });
+    return res.json({ success: true });
+  } catch (e) {
+    console.error("Stock feed delete link error:", e);
+    return res.status(500).json({ success: false, message: "Failed to remove the link" });
   }
 });
 
