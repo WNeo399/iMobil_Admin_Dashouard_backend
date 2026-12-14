@@ -497,8 +497,9 @@ async function pricedStock({ fresh = false, maxAgeMs = null, excludeOrderId = nu
 // /stock-chat/feed/:token). Same snapshot as the chat — In Stock at iMobile
 // or Assigned To Exyon, minus what Exyon has sold / is picking, the chat's
 // grade — but with every unit's IMEI / serial and where it is (user's
-// choice), and NO prices or costs. Hidden models are included (internal
-// use); chat-order holds are reported per row, not taken off.
+// choice), and NO prices or costs. Hidden models (Stock Chat settings) are
+// left out too (user 2026-12-14: "Remove the 给ADT and 17 pro max service
+// pack from the response"); chat-order holds are reported per row, not taken off.
 const sortKey = (u) => [modelKey(u.model), storageKey(u.storage), gradeKey(u.grade), colorKey(u.color)];
 function byUnitOrder(a, b) {
   const ka = sortKey(a);
@@ -512,8 +513,9 @@ function byUnitOrder(a, b) {
 
 async function feedStock({ fresh = false } = {}) {
   const db = await connectToDatabase();
-  const [snap, held] = await Promise.all([stockSnapshot({ fresh }), orderHolds(db)]);
-  const units = (snapUnits.get(snap) || []).slice().sort(
+  const [snap, held, settings] = await Promise.all([stockSnapshot({ fresh }), orderHolds(db), getSettings(db)]);
+  const hidden = new Set((settings.hiddenModels || []).map(modelKey).filter(Boolean));
+  const units = (snapUnits.get(snap) || []).filter((u) => !hidden.has(modelKey(u.model))).sort(
     (a, b) => byUnitOrder(a, b) || a.location.localeCompare(b.location) || (a.imei || a.serial).localeCompare(b.imei || b.serial),
   );
   const heldBy = new Map(); // unitKey → units held by open chat orders (priced + Contact us)
