@@ -12,9 +12,10 @@
 // here the next morning. A placeholder price (9999.99 and the like), zero or
 // none at all reads as "no price" — the assistant is told to ask, not guess.
 //
-// Searchable: active items with a SKU that the register doesn't archive (the
-// archive holds bookkeeping lines, special-order buckets and the like) and
-// that aren't SQT-only TE items.
+// Searchable: active items with a SKU that aren't SQT-only TE items and that
+// the name rules don't archive (bookkeeping lines, graded devices,
+// special-order buckets and the like). Items archived by hand are in when
+// they have a price — see catalogue().
 
 const crypto = require("crypto");
 const { connectToDatabase } = require("./mongodb");
@@ -88,19 +89,35 @@ async function catalogue({ fresh = false } = {}) {
   const db = await connectToDatabase();
   const projection = { sku: 1, name: 1 };
   for (const l of LISTS) projection[l.field] = 1;
+  projection.archived = 1;
+  projection.archivedReason = 1;
+  // The name-rule archive (graded devices, test items, special-order buckets,
+  // bookkeeping lines) stays out. An item archived BY HAND on Stock Monitoring
+  // only stopped being watched for restock — it is still sold (2026-12-15:
+  // SKU 20668, S23 Ultra Aftermarket-BOE, 24 in stock) — so it is searchable
+  // as long as it has a price on at least one list (that leaves out the
+  // hand-archived Surcharger / Parcel / Shipping fee lines).
   const docs = await db
     .collection(ITEMS)
     .find(
-      { active: { $ne: false }, archived: { $ne: true }, te: { $ne: true }, scope: { $ne: "te" }, sku: { $nin: [null, ""] } },
+      {
+        active: { $ne: false },
+        te: { $ne: true },
+        scope: { $ne: "te" },
+        sku: { $nin: [null, ""] },
+        $or: [{ archived: { $ne: true } }, { archivedReason: "manual" }],
+      },
       { projection },
     )
     .toArray();
-  const rows = docs.map((d) => {
+  const rows = [];
+  for (const d of docs) {
     const prices = {};
     for (const l of LISTS) prices[l.label] = price(d[l.field]);
+    if (d.archived === true && !Object.values(prices).some((p) => p != null)) continue;
     const sku = String(d.sku).trim();
-    return { sku, skuKey: sku.toLowerCase(), name: String(d.name || "").replace(/\s+/g, " ").trim(), words: words(d.name), prices };
-  });
+    rows.push({ sku, skuKey: sku.toLowerCase(), name: String(d.name || "").replace(/\s+/g, " ").trim(), words: words(d.name), prices });
+  }
   rows.sort((a, b) => a.name.localeCompare(b.name, "en", { numeric: true, sensitivity: "base" }));
   cache = { at: Date.now(), rows };
   return rows;
