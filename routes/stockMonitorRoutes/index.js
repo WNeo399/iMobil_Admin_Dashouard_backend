@@ -53,6 +53,10 @@ const { collectionMatch, SCOPE_BY_STORE } = require("../../utils/collectionFilte
 
 const RUNS = "imb_stock_runs";
 
+// Shared price links (2026-12-15) — links a colleague's AI assistant
+// searches for our prices; see priceLinks.js.
+router.use("/price-links", require("./priceLinks"));
+
 const VIEW = requirePermission("zoho:stock:view");
 
 const SCOPES = ["parts", "accessory"];

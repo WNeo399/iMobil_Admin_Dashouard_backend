@@ -104,6 +104,9 @@ var shipmentWebhookRouter = require('./routes/shipmentWebhookRoutes/index');
 // Public: the random per-customer token in the link is the credential
 // (staff send it on WhatsApp); rate-limited per link inside the router.
 var stockChatPublicRouter = require('./routes/stockChatPublicRoutes/index');
+// Shared price links — GET /parts-prices/:token?q=. Public: the token made on
+// Price Monitoring is the credential; rate-limited per link inside the router.
+var partsPricePublicRouter = require('./routes/partsPricePublicRoutes/index');
 var { authenticate } = require('./middleware/auth');
 
 var app = express();
@@ -163,6 +166,7 @@ app.use('/widget', widgetRouter);
 // inside the router (trusted lookup server bypasses via the shared secret).
 app.use('/svp', svpPublicRouter);
 app.use('/stock-chat', stockChatPublicRouter);
+app.use('/parts-prices', partsPricePublicRouter);
 // Static serve for the built widget bundles produced by
 // `npm run build:to-backend` in the iMobile_Widget repo. Each bundle
 // lands at public/widgets/<widget-name>/v<N>.js and is served from
