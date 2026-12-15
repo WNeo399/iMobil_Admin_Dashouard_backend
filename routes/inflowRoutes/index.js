@@ -333,9 +333,12 @@ router.post("/salesorders", CREATE, async (req, res) => {
       if (!li) continue;
       const sku = String(li.sku == null ? "" : li.sku).trim();
       const description = String(li.description == null ? "" : li.description).trim();
+      // Our own (Zoho) SKU, when the line was typed in and a product picked
+      // (2026-12-15) — stored as the dispatch SKU; beats the barcode mapping.
+      const imbSku = String(li.imbSku == null ? "" : li.imbSku).trim();
       const quantity = num(li.quantity);
       const unitPrice = round2(li.unitPrice);
-      if ((!sku && !description) || quantity <= 0) continue;
+      if ((!sku && !description && !imbSku) || quantity <= 0) continue;
       const line = {
         sku,
         description,
@@ -343,6 +346,7 @@ router.post("/salesorders", CREATE, async (req, res) => {
         unitPrice,
         subTotal: round2(li.subTotal == null || li.subTotal === "" ? quantity * unitPrice : li.subTotal),
       };
+      if (imbSku) line.imbSku = imbSku;
       // The supplier's own item number, when the file carries one — kept
       // for reference; nothing downstream keys on it.
       const itemNo = String(li.itemNo == null ? "" : li.itemNo).trim();
@@ -367,7 +371,7 @@ router.post("/salesorders", CREATE, async (req, res) => {
     const customerId = await upsertNamed(db, CUSTOMERS, customerName, now);
     const vendorId = await upsertNamed(db, VENDORS, vendorName, now);
 
-    const barcodes = [...new Set(lineItems.map((li) => li.sku).filter(Boolean))];
+    const barcodes = [...new Set(lineItems.filter((li) => !li.imbSku).map((li) => li.sku).filter(Boolean))];
     let mapped = 0;
     if (barcodes.length) {
       const maps = await db
@@ -376,7 +380,7 @@ router.post("/salesorders", CREATE, async (req, res) => {
         .toArray();
       const skuByBarcode = new Map(maps.map((m) => [m.barcode, m.sku]));
       for (const li of lineItems) {
-        if (skuByBarcode.has(li.sku)) {
+        if (!li.imbSku && skuByBarcode.has(li.sku)) {
           li.imbSku = skuByBarcode.get(li.sku);
           mapped++;
         }
