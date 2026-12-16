@@ -370,6 +370,9 @@ const ROLE_PERMISSIONS = {
     // RepairDesk ticket list + Detail, changing a ticket's status and adding
     // notes — like iMobile Admin / iMobile Repair Admin
     "repair:*:*",
+    // Picking → Pick Records (2026-12-16, user): view only — no Release,
+    // no picking on the PDA
+    "pick:record:view",
   ],
   // Exyon Operation (2026-10-08): the Exyon Accessories menu — Orders,
   // Dispatch (processing orders: tracking numbers, shipping labels) and Pick
