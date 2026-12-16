@@ -1,0 +1,782 @@
+// Warehouse picking (2026-11-16). iMobile Warehouse Staff pick orders on a
+// PDA: they scan (or type) the order on the printed paper, scan each item —
+// or tap / type a quantity when it has no barcode label — and submit. We
+// keep a pick record: what was picked, what was short (and why), who picked
+// it, when they started and when they submitted. RECORD ONLY — nothing is
+// written to Zoho or InFlow (user 2026-11-16).
+//
+// Orders come from two places:
+//   · Zoho Inventory sales orders (SO-95000), also found from a package /
+//     packing slip (P27505) or an invoice (INV-158011, whose reference is
+//     the SO number) — only a sales order prints a barcode;
+//   · InFlow orders in our own inflow_salesorders (SO-003874(PO11316…)),
+//     typed in full or in part.
+//
+//   GET  /picking/find?code=         the orders a scanned / typed code points at
+//   GET  /picking/order?source=&id=  one order's lines (with bin locations)
+//   POST /picking/start              open an order to pick: its lines + a NEW pick
+//                                    record (status "picking", started now) — or,
+//                                    when the picker has an unfinished pick of it,
+//                                    that one to carry on (fresh: true = start over)
+//   POST /picking/progress           the picked counts so far (from the PDA, quietly)
+//   POST /picking/discard            the picker dropped an unfinished pick
+//   POST /picking/submit             finish the pick (status "submitted")
+//   GET  /picking/mine               the picker's own picks today
+//   GET  /picking/records            Pick Records (pick:record:view)
+//   GET  /picking/records/:id
+//
+// A pick record (2026-12-16) exists from the moment the order is opened, so
+// the start time is the server's and an unfinished pick still shows up:
+//   picking   → opened, not submitted yet (counts follow /progress)
+//   submitted → done; ordered / picked / short per line
+//   discarded → the picker dropped it on the PDA
+// Records from before 2026-12-16 have no status: they were submitted.
+//
+// One picker per order (user 2026-12-16): an order with an open pick is
+// LOCKED to its picker — /start refuses everyone else (answer `locked`).
+// A lock lapses after LOCK_IDLE_MS without a scan / tap (the PDA died, the
+// picker went home): the next picker takes the order over and the old pick
+// becomes "discarded" (discardNote says by whom). A supervisor can release a
+// lock straight away in Pick Records (pick:record:release). A unique index
+// (one "picking" record per order) stops two PDAs taking it at once.
+//   GET  /picking/status?source=&id= the order's pick status for the PDA: its
+//                                    open pick (lock) + last submitted pick
+//   POST /picking/records/:id/release  release a lock (pick:record:release)
+
+var express = require("express");
+var router = express.Router();
+const { ObjectId } = require("mongodb");
+const { connectToDatabase } = require("../../utils/mongodb");
+const { requirePermission } = require("../../middleware/auth");
+const { handleZohoInventoryRequest } = require("../../utils/zohoRequest");
+
+const PICK = requirePermission("pick:order:pick");
+const VIEW = requirePermission("pick:record:view");
+const RELEASE = requirePermission("pick:record:release");
+const PICKS = "imb_pick_records";
+const INFLOW_ORDERS = "inflow_salesorders";
+const STOCK_ITEMS = "imb_stock_items";
+const ZOHO_ORG = "746138234";
+const ZOHO = "https://www.zohoapis.com/inventory/v1";
+// user 2026-12-16: "Damaged" out, "Cancelled" in (old picks keep "Damaged")
+const SHORT_REASONS = ["Out of stock", "Cannot find it", "Cancelled", "Not a stock item", "Other"];
+const MAX_SCANS_PER_LINE = 300;
+const PICKING = "picking";
+const SUBMITTED = "submitted";
+const DISCARDED = "discarded";
+// submitted picks, including the ones from before statuses existed
+const SUBMITTED_Q = { status: { $nin: [PICKING, DISCARDED] } };
+const isSubmitted = (r) => !!r && r.status !== PICKING && r.status !== DISCARDED;
+// an unfinished pick older than this no longer counts as "being picked"
+const PICKING_FRESH_MS = 12 * 3600 * 1000;
+// how long the picker's own unfinished pick can be carried on (any device)
+const RESUME_MS = 7 * 24 * 3600 * 1000;
+// an open pick locks its order until this long after its last scan / tap
+const LOCK_IDLE_MS = 2 * 3600 * 1000;
+const lastActivity = (r) => Math.max(+new Date(r.startedAt || 0), +new Date(r.progressAt || 0));
+const isLocking = (r, now = Date.now()) => !!r && r.status === PICKING && now - lastActivity(r) < LOCK_IDLE_MS;
+// what the PDA shows about a lock
+const lockInfo = (r) => ({
+  _id: r._id,
+  by: r.picker,
+  since: r.startedAt,
+  lastAt: new Date(lastActivity(r)),
+  until: new Date(lastActivity(r) + LOCK_IDLE_MS),
+  totals: r.totals,
+});
+const validClientId = (v) => (/^[A-Za-z0-9_-]{8,64}$/.test(String(v || "")) ? String(v) : null);
+const userError = (message, status = 400) => Object.assign(new Error(message), { status, user: true });
+
+const actor = (req) => (req.user && req.user.username) || null;
+const clean = (v) => String(v == null ? "" : v).replace(/\s+/g, " ").trim();
+// A scanned / typed code, compared without case or spaces.
+const codeKey = (v) => String(v == null ? "" : v).replace(/\s+/g, "").toUpperCase();
+const escapeRegex = (v) => String(v).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const melbourneDay = (d = new Date()) => new Intl.DateTimeFormat("en-CA", { timeZone: "Australia/Melbourne" }).format(d);
+
+async function zget(path) {
+  const url = `${ZOHO}${path}${path.includes("?") ? "&" : "?"}organization_id=${ZOHO_ORG}`;
+  const data = await handleZohoInventoryRequest(url);
+  if (!data || (data.code !== undefined && data.code !== 0)) {
+    const err = new Error((data && data.message) || "Zoho didn't answer");
+    err.zoho = true;
+    throw err;
+  }
+  return data;
+}
+
+let indexed = false;
+async function db() {
+  const d = await connectToDatabase();
+  if (!indexed) {
+    await Promise.all([
+      d.collection(PICKS).createIndex({ clientId: 1 }, { unique: true, partialFilterExpression: { clientId: { $type: "string" } } }),
+      d.collection(PICKS).createIndex({ source: 1, orderId: 1, submittedAt: -1 }),
+      d.collection(PICKS).createIndex({ day: 1, submittedAt: -1 }),
+      d.collection(PICKS).createIndex({ picker: 1, day: 1 }),
+    ]);
+    // the lock: at most one open ("picking") pick per order. Best-effort —
+    // /start checks the lock itself too, this only closes the race.
+    await d
+      .collection(PICKS)
+      .createIndex({ source: 1, orderId: 1 }, { unique: true, name: "one_open_pick_per_order", partialFilterExpression: { status: PICKING } })
+      .catch((e) => console.error("Picking lock index:", e.message));
+    indexed = true;
+  }
+  return d;
+}
+
+// The latest SUBMITTED pick of each order, for "already picked by … at …",
+// and an unfinished one, for "being picked by … since …".
+async function lastPicks(d, source, ids) {
+  if (!ids.length) return { done: new Map(), picking: new Map() };
+  const orderId = { $in: ids.map(String) };
+  const [rows, open] = await Promise.all([
+    d.collection(PICKS)
+      .find({ source, orderId, ...SUBMITTED_Q }, { projection: { orderId: 1, picker: 1, submittedAt: 1, complete: 1, totals: 1 } })
+      .sort({ submittedAt: -1 })
+      .toArray(),
+    d.collection(PICKS)
+      .find({ source, orderId, status: PICKING, startedAt: { $gte: new Date(Date.now() - RESUME_MS) } }, { projection: { orderId: 1, picker: 1, startedAt: 1, progressAt: 1, totals: 1, status: 1 } })
+      .sort({ startedAt: -1 })
+      .toArray(),
+  ]);
+  const done = new Map();
+  for (const r of rows) {
+    if (!done.has(r.orderId)) done.set(r.orderId, { by: r.picker, at: r.submittedAt, complete: r.complete, short: (r.totals && r.totals.short) || 0, count: 0 });
+    done.get(r.orderId).count += 1;
+  }
+  const picking = new Map();
+  for (const r of open) if (!picking.has(r.orderId)) picking.set(r.orderId, { by: r.picker, at: r.startedAt, locked: isLocking(r), lastAt: new Date(lastActivity(r)), totals: r.totals });
+  return { done, picking };
+}
+
+// For the pick screen: the last submitted picks of an order, and anyone
+// else picking it right now (not this device's own pick).
+async function orderPicks(d, order, ownClientId) {
+  const [previousPicks, inProgress] = await Promise.all([
+    d.collection(PICKS)
+      .find({ source: order.source, orderId: order.id, ...SUBMITTED_Q }, { projection: { picker: 1, submittedAt: 1, complete: 1, totals: 1 } })
+      .sort({ submittedAt: -1 })
+      .limit(5)
+      .toArray(),
+    d.collection(PICKS)
+      .find(
+        {
+          source: order.source,
+          orderId: order.id,
+          status: PICKING,
+          startedAt: { $gte: new Date(Date.now() - PICKING_FRESH_MS) },
+          ...(ownClientId ? { clientId: { $ne: ownClientId } } : {}),
+        },
+        { projection: { picker: 1, startedAt: 1, totals: 1 } },
+      )
+      .sort({ startedAt: -1 })
+      .limit(5)
+      .toArray(),
+  ]);
+  return { previousPicks, inProgress };
+}
+
+// ── finding the order ───────────────────────────────────────────────
+async function zohoCandidates(up) {
+  const out = [];
+  const add = (s) => {
+    if (s && !out.some((o) => o.id === s.salesorder_id)) {
+      out.push({
+        source: "zoho",
+        id: s.salesorder_id,
+        number: s.salesorder_number,
+        customer: s.customer_name || "",
+        date: s.date || "",
+        status: s.order_status || s.status || "",
+      });
+    }
+  };
+  const bySoNumber = async (num) => {
+    const r = await zget(`/salesorders?salesorder_number=${encodeURIComponent(num)}`);
+    (r.salesorders || []).filter((s) => codeKey(s.salesorder_number) === codeKey(num)).forEach(add);
+  };
+  let m;
+  if ((m = up.match(/^SO-?(\d+)$/)) || (m = up.match(/^(\d{3,})$/))) {
+    await bySoNumber(`SO-${m[1]}`);
+  } else if ((m = up.match(/^P-?(\d+)$/))) {
+    // a package / packing slip → its sales order
+    const r = await zget(`/packages?package_number=${encodeURIComponent("P" + m[1])}`);
+    for (const p of (r.packages || []).filter((p) => codeKey(p.package_number) === "P" + m[1])) {
+      if (p.salesorder_number) await bySoNumber(p.salesorder_number);
+    }
+  } else if ((m = up.match(/^INV-?(\d+)$/))) {
+    // an invoice → the SO number in its reference
+    const r = await zget(`/invoices?invoice_number=${encodeURIComponent("INV-" + m[1])}`);
+    for (const inv of (r.invoices || []).filter((i) => codeKey(i.invoice_number) === "INV-" + m[1])) {
+      const ref = codeKey(inv.reference_number);
+      const so = ref.match(/SO-?(\d+)/);
+      if (so) await bySoNumber(`SO-${so[1]}`);
+    }
+  }
+  return out;
+}
+
+async function inflowCandidates(d, up) {
+  if (up.length < 4) return [];
+  const ors = [{ invoiceNumber: new RegExp(escapeRegex(up), "i") }];
+  // "3874" / "SO3874" → SO-003874(…)
+  const digits = (up.match(/^(?:SO-?)?0*(\d{3,})$/) || [])[1];
+  if (digits) ors.push({ invoiceNumber: new RegExp(`^SO-0*${digits}(?!\\d)`, "i") });
+  const rows = await d
+    .collection(INFLOW_ORDERS)
+    .find({ $or: ors, isCreditNote: { $ne: true } }, { projection: { invoiceNumber: 1, customerName: 1, invoiceDate: 1, lineItems: 1 } })
+    .sort({ invoiceDate: -1 })
+    .limit(10)
+    .toArray();
+  return rows.map((o) => ({
+    source: "inflow",
+    id: String(o._id),
+    number: o.invoiceNumber,
+    customer: o.customerName || "",
+    date: o.invoiceDate ? new Date(o.invoiceDate).toISOString().slice(0, 10) : "",
+    status: "",
+    lines: (o.lineItems || []).length,
+  }));
+}
+
+router.get("/find", PICK, async (req, res) => {
+  try {
+    const up = codeKey(req.query.code);
+    if (!up) return res.status(400).json({ success: false, message: "Scan or type the order number" });
+    const d = await db();
+    let zohoError = null;
+    const [zoho, inflow] = await Promise.all([
+      zohoCandidates(up).catch((e) => { zohoError = e.message; return []; }),
+      inflowCandidates(d, up),
+    ]);
+    const all = zoho.concat(inflow);
+    for (const source of ["zoho", "inflow"]) {
+      const picks = await lastPicks(d, source, all.filter((c) => c.source === source).map((c) => c.id));
+      all.filter((c) => c.source === source).forEach((c) => {
+        c.lastPick = picks.done.get(String(c.id)) || null;
+        c.picking = picks.picking.get(String(c.id)) || null;
+      });
+    }
+    if (!all.length) {
+      return res.json({
+        success: true,
+        candidates: [],
+        message: zohoError ? `Zoho couldn't be checked (${zohoError}) and no InFlow order matches ${up}` : `No order found for ${up}`,
+      });
+    }
+    return res.json({ success: true, candidates: all, zohoError });
+  } catch (e) {
+    console.error("Picking find error:", e);
+    return res.status(500).json({ success: false, message: "Couldn't look the order up — try again" });
+  }
+});
+
+// ── one order's lines ───────────────────────────────────────────────
+// { order, lines: [{ key, sku, name, qty, codes, location }] } — codes are
+// what a scan may match (Zoho: the SKU; InFlow: our SKU and the customer's
+// barcode).
+async function loadOrder(d, source, id) {
+  if (source === "zoho") {
+    if (!/^\d{6,25}$/.test(String(id))) return { error: "Bad order id", status: 400 };
+    let r;
+    try {
+      r = await zget(`/salesorders/${id}`);
+    } catch (e) {
+      return { error: `Zoho: ${e.message}`, status: 502 };
+    }
+    const so = r.salesorder;
+    if (!so) return { error: "Sales order not found", status: 404 };
+    const status = so.order_status || so.status || "";
+    if (/void/i.test(status)) return { error: `${so.salesorder_number} is void`, status: 409 };
+    return {
+      order: { source, id: String(so.salesorder_id), number: so.salesorder_number, customer: so.customer_name || "", date: so.date || "", status, reference: so.reference_number || "" },
+      lines: (so.line_items || []).map((l) => ({
+        key: String(l.line_item_id),
+        sku: clean(l.sku),
+        name: clean(l.name),
+        qty: Math.max(0, Math.round(Number(l.quantity) || 0)),
+        codes: [codeKey(l.sku)].filter(Boolean),
+      })),
+    };
+  }
+  if (source === "inflow") {
+    if (!ObjectId.isValid(String(id))) return { error: "Bad order id", status: 400 };
+    const o = await d.collection(INFLOW_ORDERS).findOne({ _id: new ObjectId(String(id)) });
+    if (!o) return { error: "InFlow order not found", status: 404 };
+    return {
+      order: { source, id: String(o._id), number: o.invoiceNumber, customer: o.customerName || "", date: o.invoiceDate ? new Date(o.invoiceDate).toISOString().slice(0, 10) : "", status: "" },
+      lines: (o.lineItems || []).map((l, i) => ({
+        key: "i" + i,
+        sku: clean(l.imbSku || l.sku),
+        barcode: clean(l.sku),
+        name: clean(l.description),
+        qty: Math.max(0, Math.round(Number(l.quantity) || 0)),
+        codes: [...new Set([codeKey(l.imbSku), codeKey(l.sku)].filter(Boolean))],
+      })),
+    };
+  }
+  return { error: "Unknown order source", status: 400 };
+}
+
+// The shelf bin inside a register location: "A1-C2-L3", "A3-A-L3-18", also
+// out of "Discontinue A4-G1-L2" or "A2-C2-L5-07 , A2-C2-L7-07" (the first
+// one). "N/A", "Discontinue", "New", "Display shelf" carry none.
+const binOf = (loc) => {
+  const m = String(loc || "").match(/(?:^|[^A-Z0-9])([A-Z]\d+(?:-[A-Z0-9]+)+)/i);
+  return m ? m[1].toUpperCase() : "";
+};
+
+// Bin locations from the stock register, then the lines in shelf order:
+// lines with a bin by the bin, then other notes ("N/A", "Discontinue"),
+// then no location at all; the order's own line order breaks ties.
+async function withLocations(d, lines) {
+  const skus = [...new Set(lines.map((l) => l.sku).filter(Boolean))];
+  const items = skus.length
+    ? await d.collection(STOCK_ITEMS).find({ sku: { $in: skus } }, { projection: { sku: 1, location: 1 } }).toArray()
+    : [];
+  const loc = new Map(items.map((i) => [String(i.sku), clean(i.location)]));
+  lines.forEach((l, i) => { l.location = loc.get(l.sku) || ""; l.bin = binOf(l.location); l.order = i; });
+  const rank = (l) => (l.bin ? 0 : l.location ? 1 : 2);
+  const cmp = (x, y) => x.localeCompare(y, "en", { numeric: true, sensitivity: "base" });
+  return lines.sort((a, b) =>
+    rank(a) - rank(b) ||
+    cmp(a.bin, b.bin) ||
+    cmp(a.location, b.location) ||
+    a.order - b.order,
+  );
+}
+
+router.get("/order", PICK, async (req, res) => {
+  try {
+    const d = await db();
+    const r = await loadOrder(d, String(req.query.source || ""), String(req.query.id || ""));
+    if (r.error) return res.status(r.status).json({ success: false, message: r.error });
+    const lines = await withLocations(d, r.lines);
+    const { previousPicks, inProgress } = await orderPicks(d, r.order);
+    return res.json({ success: true, order: r.order, lines, previousPicks, inProgress, shortReasons: SHORT_REASONS });
+  } catch (e) {
+    console.error("Picking order error:", e);
+    return res.status(500).json({ success: false, message: "Couldn't load the order — try again" });
+  }
+});
+
+// ── a pick's lines ──────────────────────────────────────────────────
+// The order's lines (authoritative names / quantities) + what the device
+// says was picked. strict (submit): an impossible count or a short line
+// without a reason is refused; otherwise (progress) counts are clamped.
+function pickLines(orderLines, sentLines, strict) {
+  const sent = new Map((Array.isArray(sentLines) ? sentLines : []).map((l) => [String(l && l.key), l || {}]));
+  return orderLines.map((l) => {
+    const s = sent.get(l.key) || {};
+    let picked = Math.round(Number(s.picked) || 0);
+    if (picked < 0 || picked > l.qty) {
+      if (strict) throw userError(`${l.sku || l.name}: picked ${picked} of ${l.qty}`);
+      picked = Math.min(Math.max(picked, 0), l.qty);
+    }
+    const short = l.qty - picked;
+    const reason = short ? clean(s.reason).slice(0, 120) : "";
+    if (strict && short && !reason) throw userError(`${l.sku || l.name}: say why ${short} ${short === 1 ? "is" : "are"} short`);
+    const scans = (Array.isArray(s.scans) ? s.scans : [])
+      .slice(0, MAX_SCANS_PER_LINE)
+      .map((x) => ({ at: new Date(x && x.at), code: clean(x && x.code).slice(0, 80) }))
+      .filter((x) => !isNaN(x.at));
+    return {
+      key: l.key,
+      sku: l.sku,
+      barcode: l.barcode || undefined,
+      name: l.name,
+      location: l.location,
+      ordered: l.qty,
+      picked,
+      short,
+      reason,
+      scanned: scans.length,
+      tapped: Math.max(0, Math.round(Number(s.taps) || 0)),
+      scans,
+    };
+  });
+}
+
+const totalsOf = (lines) => ({
+  lines: lines.length,
+  ordered: lines.reduce((n, l) => n + l.ordered, 0),
+  picked: lines.reduce((n, l) => n + l.picked, 0),
+  short: lines.reduce((n, l) => n + l.short, 0),
+  shortLines: lines.filter((l) => l.short).length,
+});
+
+// ── start a pick ─────────────────────────────────────────────────────
+// Body: { clientId, source, id, fresh }. Loads the order (one Zoho read) and
+// opens its pick record — status "picking", startedAt = now (server clock),
+// every line at 0 picked. A retry with the same clientId returns the same
+// record.
+// Resume from the server (user 2026-12-16): when the picker already has an
+// unfinished pick of this order (last 7 days, any device), nothing is
+// created — the answer carries `resumable` (its clientId, start time and the
+// counts saved by /progress) for the PDA to carry on. fresh: true = start
+// over: the picker's unfinished picks of this order become "discarded" and a
+// new one is opened.
+router.post("/start", PICK, async (req, res) => {
+  try {
+    const b = req.body || {};
+    const clientId = validClientId(b.clientId);
+    if (!clientId) return res.status(400).json({ success: false, message: "Bad pick id — reload the page" });
+    const d = await db();
+    const r = await loadOrder(d, String(b.source || ""), String(b.id || ""));
+    if (r.error) return res.status(r.status).json({ success: false, message: r.error });
+    const lines = await withLocations(d, r.lines);
+
+    let record = await d.collection(PICKS).findOne({ clientId });
+    if (record && (record.source !== r.order.source || record.orderId !== r.order.id)) {
+      return res.status(409).json({ success: false, message: "This pick id belongs to another order — reload the page" });
+    }
+    if (!record) {
+      const now = new Date();
+      const me = actor(req);
+      // the lock: someone else's open pick of this order
+      const open = await d.collection(PICKS).find({ source: r.order.source, orderId: r.order.id, status: PICKING }).toArray();
+      const holder = open.find((p) => p.picker !== me && isLocking(p, +now));
+      if (holder) {
+        return res.json({ success: true, order: r.order, locked: lockInfo(holder), message: `${holder.picker} is picking ${r.order.number}` });
+      }
+      // someone else's lapsed lock: taken over (their pick can't be submitted any more)
+      const lapsed = open.filter((p) => p.picker !== me).map((p) => p._id);
+      if (lapsed.length) {
+        await d.collection(PICKS).updateMany(
+          { _id: { $in: lapsed }, status: PICKING },
+          { $set: { status: DISCARDED, discardedAt: now, discardNote: `lock lapsed — taken over by ${me}` } },
+        );
+      }
+      const mineOpen = { source: r.order.source, orderId: r.order.id, picker: me, status: PICKING };
+      if (b.fresh === true) {
+        await d.collection(PICKS).updateMany(mineOpen, { $set: { status: DISCARDED, discardedAt: now, discardNote: "started over" } });
+      } else {
+        const prev = await d
+          .collection(PICKS)
+          .find({ ...mineOpen, startedAt: { $gte: new Date(now - RESUME_MS) } })
+          .sort({ startedAt: -1 })
+          .limit(1)
+          .next();
+        if (prev) {
+          const { previousPicks, inProgress } = await orderPicks(d, r.order, prev.clientId);
+          return res.json({
+            success: true,
+            order: r.order,
+            lines,
+            previousPicks,
+            inProgress: inProgress.filter((p) => p.picker !== actor(req)),
+            shortReasons: SHORT_REASONS,
+            resumable: {
+              _id: prev._id,
+              clientId: prev.clientId,
+              startedAt: prev.startedAt,
+              progressAt: prev.progressAt || null,
+              totals: prev.totals,
+              lines: (prev.lines || []).map((l) => ({ key: l.key, picked: l.picked, reason: l.reason || "", scans: l.scans || [], tapped: l.tapped || 0 })),
+            },
+          });
+        }
+      }
+      const out = pickLines(lines, [], false);
+      const totals = totalsOf(out);
+      const doc = {
+        clientId,
+        status: PICKING,
+        source: r.order.source,
+        orderId: r.order.id,
+        orderNumber: r.order.number,
+        customer: r.order.customer,
+        orderDate: r.order.date,
+        lines: out,
+        totals,
+        complete: false,
+        picker: actor(req),
+        startedAt: now,
+        submittedAt: null,
+        progressAt: null,
+        day: melbourneDay(now),
+        durationSec: null,
+        device: clean(req.get("user-agent")).slice(0, 200),
+      };
+      try {
+        const ins = await d.collection(PICKS).insertOne(doc);
+        record = { ...doc, _id: ins.insertedId };
+      } catch (e) {
+        if (!(e && e.code === 11000)) throw e;
+        record = await d.collection(PICKS).findOne({ clientId });
+        if (!record) {
+          // not our clientId: another PDA opened this order a moment ago
+          const other = await d.collection(PICKS).findOne({ source: r.order.source, orderId: r.order.id, status: PICKING });
+          if (other && other.picker !== me) {
+            return res.json({ success: true, order: r.order, locked: lockInfo(other), message: `${other.picker} is picking ${r.order.number}` });
+          }
+          throw e;
+        }
+      }
+    }
+    const { previousPicks, inProgress } = await orderPicks(d, r.order, clientId);
+    return res.json({
+      success: true,
+      order: r.order,
+      lines,
+      previousPicks,
+      inProgress,
+      shortReasons: SHORT_REASONS,
+      record: { _id: record._id, status: record.status, startedAt: record.startedAt },
+    });
+  } catch (e) {
+    console.error("Picking start error:", e);
+    return res.status(500).json({ success: false, message: "Couldn't open the order — try again" });
+  }
+});
+
+// ── progress while picking ───────────────────────────────────────────
+// Body: { clientId, lines: [{ key, picked, reason, scans, taps }] }. Sent
+// quietly by the PDA a moment after each scan / tap, so Pick Records shows
+// how far an unfinished pick got. No Zoho call: the lines come from the
+// record. Only the picker's own record, and only while it is "picking".
+router.post("/progress", PICK, async (req, res) => {
+  try {
+    const b = req.body || {};
+    const clientId = validClientId(b.clientId);
+    if (!clientId) return res.status(400).json({ success: false, message: "Bad pick id" });
+    const d = await db();
+    const rec = await d.collection(PICKS).findOne({ clientId }, { projection: { status: 1, picker: 1, lines: 1, discardNote: 1 } });
+    if (!rec) return res.status(404).json({ success: false, message: "Pick not found" });
+    if (rec.picker !== actor(req)) return res.status(403).json({ success: false, message: "Not your pick" });
+    if (rec.status !== PICKING) return res.json({ success: true, ignored: rec.status, note: rec.discardNote || "" });
+    const orderLines = (rec.lines || []).map((l) => ({ key: l.key, sku: l.sku, barcode: l.barcode, name: l.name, location: l.location, qty: l.ordered }));
+    const out = pickLines(orderLines, b.lines, false);
+    const totals = totalsOf(out);
+    const now = new Date();
+    await d.collection(PICKS).updateOne(
+      { _id: rec._id, status: PICKING },
+      { $set: { lines: out, totals, complete: totals.short === 0, progressAt: now } },
+    );
+    return res.json({ success: true, at: now, totals });
+  } catch (e) {
+    console.error("Picking progress error:", e);
+    return res.status(500).json({ success: false, message: "Couldn't save the progress" });
+  }
+});
+
+// ── discard an unfinished pick ───────────────────────────────────────
+router.post("/discard", PICK, async (req, res) => {
+  try {
+    const clientId = validClientId((req.body || {}).clientId);
+    if (!clientId) return res.status(400).json({ success: false, message: "Bad pick id" });
+    const d = await db();
+    const now = new Date();
+    const u = await d.collection(PICKS).updateOne(
+      { clientId, picker: actor(req), status: PICKING },
+      { $set: { status: DISCARDED, discardedAt: now } },
+    );
+    return res.json({ success: true, discarded: u.modifiedCount === 1 });
+  } catch (e) {
+    console.error("Picking discard error:", e);
+    return res.status(500).json({ success: false, message: "Couldn't discard the pick" });
+  }
+});
+
+// ── submit ───────────────────────────────────────────────────────────
+// Body: { clientId, source, id, startedAt, lines: [{ key, picked, reason,
+// scans: [{ at, code }], taps }] }. The order is re-read, so names and
+// quantities come from Zoho / InFlow, never from the device. clientId makes
+// a re-sent submit (flaky Wi-Fi) land once. The record opened by /start is
+// finished in place (its server start time stays); a pick with no record
+// (started before 2026-12-16) is written new with the device's start time.
+router.post("/submit", PICK, async (req, res) => {
+  try {
+    const b = req.body || {};
+    const clientId = validClientId(b.clientId);
+    const d = await db();
+    const existing = clientId ? await d.collection(PICKS).findOne({ clientId }) : null;
+    if (isSubmitted(existing)) return res.json({ success: true, duplicate: true, record: existing });
+    if (existing && existing.picker !== actor(req)) {
+      return res.status(403).json({ success: false, message: `This pick was started by ${existing.picker}` });
+    }
+    if (existing && existing.status === DISCARDED) {
+      return res.status(409).json({
+        success: false,
+        taken: true,
+        message: `This pick can't be submitted any more (${existing.discardNote || "discarded"}) — open the order again`,
+      });
+    }
+    const r = await loadOrder(d, String(b.source || ""), String(b.id || ""));
+    if (r.error) return res.status(r.status).json({ success: false, message: r.error });
+    if (existing && (existing.source !== r.order.source || existing.orderId !== r.order.id)) {
+      return res.status(409).json({ success: false, message: "This pick belongs to another order" });
+    }
+    const lines = await withLocations(d, r.lines);
+    const out = pickLines(lines, b.lines, true);
+    const totals = totalsOf(out);
+
+    const now = new Date();
+    let startedAt = existing ? existing.startedAt : new Date(b.startedAt);
+    // the device clock (no record): trusted only within the last day
+    if (!existing && (isNaN(startedAt) || startedAt > now || now - startedAt > 24 * 3600 * 1000)) startedAt = null;
+    const fields = {
+      status: SUBMITTED,
+      orderNumber: r.order.number,
+      customer: r.order.customer,
+      orderDate: r.order.date,
+      lines: out,
+      totals,
+      complete: totals.short === 0,
+      submittedAt: now,
+      day: melbourneDay(now),
+      durationSec: startedAt ? Math.max(0, Math.round((now - new Date(startedAt)) / 1000)) : null,
+      device: clean(req.get("user-agent")).slice(0, 200),
+    };
+
+    if (existing) {
+      await d.collection(PICKS).updateOne({ _id: existing._id, status: PICKING }, { $set: fields });
+      const record = await d.collection(PICKS).findOne({ _id: existing._id });
+      return res.json({ success: true, record });
+    }
+    const doc = { ...(clientId ? { clientId } : {}), source: r.order.source, orderId: r.order.id, picker: actor(req), startedAt, ...fields };
+    const ins = await d.collection(PICKS).insertOne(doc);
+    return res.json({ success: true, record: { ...doc, _id: ins.insertedId } });
+  } catch (e) {
+    if (e && e.user) return res.status(e.status).json({ success: false, message: e.message });
+    if (e && e.code === 11000) {
+      const d = await db();
+      const dup = await d.collection(PICKS).findOne({ clientId: String((req.body || {}).clientId) });
+      return res.json({ success: true, duplicate: true, record: dup });
+    }
+    console.error("Picking submit error:", e);
+    return res.status(500).json({ success: false, message: "Couldn't save the pick — try again" });
+  }
+});
+
+// ── an order's pick status (for the PDA) ────────────────────────────
+// { open: the current pick of the order (lock) or null, lastPick: the
+// latest submitted pick with its lines (no scan list) or null }. Anyone who
+// picks may see it — "who picked this, how much" (user 2026-12-16).
+router.get("/status", PICK, async (req, res) => {
+  try {
+    const source = String(req.query.source || "");
+    const orderId = String(req.query.id || "");
+    if (!["zoho", "inflow"].includes(source) || !orderId) return res.status(400).json({ success: false, message: "Bad order" });
+    const d = await db();
+    const [open, lastPick] = await Promise.all([
+      d.collection(PICKS).find({ source, orderId, status: PICKING }).sort({ startedAt: -1 }).limit(1).next(),
+      d.collection(PICKS)
+        .find({ source, orderId, ...SUBMITTED_Q }, { projection: { "lines.scans": 0, device: 0, clientId: 0 } })
+        .sort({ submittedAt: -1 })
+        .limit(1)
+        .next(),
+    ]);
+    const picks = await d.collection(PICKS).countDocuments({ source, orderId, ...SUBMITTED_Q });
+    return res.json({
+      success: true,
+      open: open ? { ...lockInfo(open), locked: isLocking(open), mine: open.picker === actor(req) } : null,
+      lastPick,
+      picks,
+    });
+  } catch (e) {
+    console.error("Picking status error:", e);
+    return res.status(500).json({ success: false, message: "Couldn't load the pick status" });
+  }
+});
+
+// ── release a lock (supervisor) ──────────────────────────────────────
+router.post("/records/:id/release", RELEASE, async (req, res) => {
+  try {
+    if (!ObjectId.isValid(req.params.id)) return res.status(400).json({ success: false, message: "Bad id" });
+    const d = await db();
+    const now = new Date();
+    const u = await d.collection(PICKS).findOneAndUpdate(
+      { _id: new ObjectId(req.params.id), status: PICKING },
+      { $set: { status: DISCARDED, discardedAt: now, discardNote: `released by ${actor(req)}`, releasedBy: actor(req) } },
+      { returnDocument: "after" },
+    );
+    const record = u && (u.value !== undefined ? u.value : u);
+    if (!record) return res.status(409).json({ success: false, message: "This pick is not open any more" });
+    return res.json({ success: true, record });
+  } catch (e) {
+    console.error("Picking release error:", e);
+    return res.status(500).json({ success: false, message: "Couldn't release the pick" });
+  }
+});
+
+// ── the picker's own picks today ────────────────────────────────────
+router.get("/mine", PICK, async (req, res) => {
+  try {
+    const d = await db();
+    const [picks, unfinished] = await Promise.all([
+      d.collection(PICKS)
+        .find({ picker: actor(req), day: melbourneDay(), ...SUBMITTED_Q }, { projection: { lines: 0, device: 0 } })
+        .sort({ submittedAt: -1 })
+        .limit(50)
+        .toArray(),
+      // unfinished, any day in the last week — carried on from any PDA
+      d.collection(PICKS)
+        .find({ picker: actor(req), status: PICKING, startedAt: { $gte: new Date(Date.now() - RESUME_MS) } }, { projection: { lines: 0, device: 0 } })
+        .sort({ startedAt: -1 })
+        .limit(20)
+        .toArray(),
+    ]);
+    return res.json({ success: true, picks, unfinished });
+  } catch (e) {
+    console.error("Picking mine error:", e);
+    return res.status(500).json({ success: false, message: "Couldn't load your picks" });
+  }
+});
+
+// ── Pick Records ─────────────────────────────────────────────────────
+router.get("/records", VIEW, async (req, res) => {
+  try {
+    const d = await db();
+    const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+    const pageSize = Math.min(Math.max(parseInt(req.query.pageSize, 10) || 25, 1), 200);
+    const q = {};
+    const day = /^\d{4}-\d{2}-\d{2}$/;
+    const from = String(req.query.from || "");
+    const to = String(req.query.to || "");
+    if (day.test(from) || day.test(to)) {
+      q.day = {};
+      if (day.test(from)) q.day.$gte = from;
+      if (day.test(to)) q.day.$lte = to;
+    }
+    if (req.query.picker) q.picker = String(req.query.picker);
+    if (req.query.source === "zoho" || req.query.source === "inflow") q.source = req.query.source;
+    // complete / short = submitted picks; picking / discarded = unfinished ones
+    if (req.query.status === "complete") Object.assign(q, SUBMITTED_Q, { complete: true });
+    if (req.query.status === "short") Object.assign(q, SUBMITTED_Q, { complete: false });
+    if (req.query.status === PICKING || req.query.status === DISCARDED) q.status = req.query.status;
+    const search = clean(req.query.search);
+    if (search) {
+      const rx = new RegExp(escapeRegex(search), "i");
+      q.$or = [{ orderNumber: rx }, { customer: rx }, { "lines.sku": rx }];
+    }
+    const [total, records, pickers] = await Promise.all([
+      d.collection(PICKS).countDocuments(q),
+      // newest first by when the pick was opened (the _id is made then)
+      d.collection(PICKS).find(q, { projection: { "lines.scans": 0, device: 0 } }).sort({ _id: -1 }).skip((page - 1) * pageSize).limit(pageSize).toArray(),
+      d.collection(PICKS).aggregate([{ $group: { _id: "$picker" } }, { $sort: { _id: 1 } }]).toArray(),
+    ]);
+    return res.json({ success: true, page, pageSize, total, records, pickers: pickers.map((p) => p._id).filter(Boolean) });
+  } catch (e) {
+    console.error("Pick records error:", e);
+    return res.status(500).json({ success: false, message: "Failed to load the pick records" });
+  }
+});
+
+router.get("/records/:id", VIEW, async (req, res) => {
+  try {
+    if (!ObjectId.isValid(req.params.id)) return res.status(400).json({ success: false, message: "Bad id" });
+    const d = await db();
+    const record = await d.collection(PICKS).findOne({ _id: new ObjectId(req.params.id) });
+    if (!record) return res.status(404).json({ success: false, message: "Pick record not found" });
+    return res.json({ success: true, record });
+  } catch (e) {
+    console.error("Pick record error:", e);
+    return res.status(500).json({ success: false, message: "Failed to load the pick record" });
+  }
+});
+
+module.exports = router;
+module.exports._internals = { codeKey, binOf, zohoCandidates, inflowCandidates, loadOrder, withLocations, pickLines, totalsOf, SHORT_REASONS };

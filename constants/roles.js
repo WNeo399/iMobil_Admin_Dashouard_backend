@@ -47,6 +47,9 @@ const ROLES = {
   IMOBILE_ACCOUNTANT: "imobile-accountant",
   // Warehouse staff — iMobile Spare Parts, Spare Parts Purchase, InFlow and Tools.
   IMOBILE_WAREHOUSE: "imobile-warehouse",
+  // Warehouse pickers (2026-11-16) — pick orders on a PDA: the picking page
+  // and nothing else.
+  IMOBILE_WAREHOUSE_STAFF: "imobile-warehouse-staff",
   // Front desk staff — SQT (like TechElite Admin), InFlow, Refurbished Device and Tools.
   IMOBILE_FRONT_DESK: "imobile-front-desk",
   // Exyon's operations staff — the Exyon Accessories menu (orders, dispatch,
@@ -79,6 +82,7 @@ const ROLE_LABELS = {
   [ROLES.SUPPLIER_WAREHOUSE]: "Supplier Warehouse",
   [ROLES.IMOBILE_ACCOUNTANT]: "iMobile Accountant",
   [ROLES.IMOBILE_WAREHOUSE]: "iMobile Warehouse",
+  [ROLES.IMOBILE_WAREHOUSE_STAFF]: "iMobile Warehouse Staff",
   [ROLES.IMOBILE_FRONT_DESK]: "iMobile Front Desk",
   [ROLES.EXYON_OPERATION]: "Exyon Operation",
   [ROLES.EXYON_ADMIN]: "Exyon Admin",
@@ -127,6 +131,7 @@ const ROLE_GROUP_OF = {
   [ROLES.SUPPLIER_WAREHOUSE]: ROLE_GROUPS.IMOBILE,
   [ROLES.IMOBILE_ACCOUNTANT]: ROLE_GROUPS.IMOBILE,
   [ROLES.IMOBILE_WAREHOUSE]: ROLE_GROUPS.IMOBILE,
+  [ROLES.IMOBILE_WAREHOUSE_STAFF]: ROLE_GROUPS.IMOBILE,
   [ROLES.IMOBILE_FRONT_DESK]: ROLE_GROUPS.IMOBILE,
   [ROLES.EXYON_OPERATION]: ROLE_GROUPS.EXYON,
   [ROLES.EXYON_ADMIN]: ROLE_GROUPS.EXYON,
@@ -174,6 +179,8 @@ const ROLE_PERMISSIONS = {
     // dashboard — review + order. Admin, iMobile Admin and iMobile Warehouse
     // only (user), so NOT inside listing:* (Purchase / Parts Supplier hold that).
     "newproduct:*:*",
+    // Picking (2026-11-16): pick orders on the PDA page + the Pick Records page
+    "pick:*:*",
   ],
   // iMobile Repair Admin: starts with full Repair access so the role is
   // usable from day one. Other permissions are pending the owner's input.
@@ -332,7 +339,12 @@ const ROLE_PERMISSIONS = {
     // Exyon Accessories (user 2026-10-21): as the Exyon Warehouse role —
     // Orders, Dispatch (incl. AusPost labels), Pick Lists (incl. Confirm dispatch)
     "exyon:accessory:view", "exyon:accessory:picklist",
+    // Picking (2026-11-16): pick orders on the PDA page + the Pick Records page
+    "pick:*:*",
   ],
+  // iMobile Warehouse Staff (2026-11-16): the PDA picking page only — find a
+  // Zoho / InFlow order, pick it, submit the pick record. Not Pick Records.
+  [ROLES.IMOBILE_WAREHOUSE_STAFF]: ["pick:order:pick"],
   // iMobile Front Desk (2026-10-05): SQT like TechElite Admin (every action,
   // and the admin-side view the frontend / the group filter give by role:
   // SQT_ADMIN_SIDE_ROLES in sqt/cases, GROUP_FILTER_ROLES in sqtRoutes/cases;

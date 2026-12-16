@@ -107,6 +107,8 @@ var stockChatPublicRouter = require('./routes/stockChatPublicRoutes/index');
 // Shared price links — GET /parts-prices/:token?q=. Public: the token made on
 // Price Monitoring is the credential; rate-limited per link inside the router.
 var partsPricePublicRouter = require('./routes/partsPricePublicRoutes/index');
+// Warehouse picking on the PDA + Pick Records (2026-11-16).
+var pickingRouter = require('./routes/pickingRoutes/index');
 var { authenticate } = require('./middleware/auth');
 
 var app = express();
@@ -244,6 +246,7 @@ app.use('/exploded', authenticate, explodedRouter);
 app.use('/website', authenticate, websiteRouter);
 app.use('/accountant', authenticate, accountantRouter);
 app.use('/embed-ordering', authenticate, embedOrderingRouter);
+app.use('/picking', authenticate, pickingRouter);
 
 // catch 404 and forward to error handler
 app.use(function(req, res, next) {
