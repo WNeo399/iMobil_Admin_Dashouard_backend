@@ -193,26 +193,38 @@ async function zohoCandidates(up) {
       });
     }
   };
-  const bySoNumber = async (num) => {
-    const r = await zget(`/salesorders?salesorder_number=${encodeURIComponent(num)}`);
-    (r.salesorders || []).filter((s) => codeKey(s.salesorder_number) === codeKey(num)).forEach(add);
+  // Some SO numbers carry a suffix, "SO-96564(RSO-10201)": look the number up
+  // as "starts with" and keep the ones whose digits end there (SO-9656 must
+  // not match SO-96564). Scanned in full, the exact one comes first.
+  const bySoDigits = async (digits, full) => {
+    const r = await zget(`/salesorders?salesorder_number_startswith=${encodeURIComponent("SO-" + digits)}`);
+    const own = new RegExp(`^SO-?${digits}(?!\\d)`);
+    const hits = (r.salesorders || []).filter((s) => own.test(codeKey(s.salesorder_number)));
+    hits.sort((a, b) => (codeKey(b.salesorder_number) === full) - (codeKey(a.salesorder_number) === full));
+    hits.forEach(add);
   };
+  const soDigits = (v) => (codeKey(v).match(/^SO-*(\d+)/) || [])[1];
+  // The prefix says what was scanned / typed (user 2026-12-16):
+  //   none (digits)  → a sales order number    SO  → the sales order
+  //   INV → an invoice → its sales order       P   → a package → its sales order
   let m;
-  if ((m = up.match(/^SO-?(\d+)$/)) || (m = up.match(/^(\d{3,})$/))) {
-    await bySoNumber(`SO-${m[1]}`);
+  if ((m = up.match(/^(\d{3,})$/))) {
+    await bySoDigits(m[1], `SO-${m[1]}`);
+  } else if (soDigits(up)) {
+    await bySoDigits(soDigits(up), up.replace(/^SO-*/, "SO-"));
   } else if ((m = up.match(/^P-?(\d+)$/))) {
     // a package / packing slip → its sales order
     const r = await zget(`/packages?package_number=${encodeURIComponent("P" + m[1])}`);
     for (const p of (r.packages || []).filter((p) => codeKey(p.package_number) === "P" + m[1])) {
-      if (p.salesorder_number) await bySoNumber(p.salesorder_number);
+      const d = soDigits(p.salesorder_number);
+      if (d) await bySoDigits(d, codeKey(p.salesorder_number));
     }
   } else if ((m = up.match(/^INV-?(\d+)$/))) {
-    // an invoice → the SO number in its reference
+    // an invoice → the SO number in its reference ("SO-96621 | Purchase Order #: …")
     const r = await zget(`/invoices?invoice_number=${encodeURIComponent("INV-" + m[1])}`);
     for (const inv of (r.invoices || []).filter((i) => codeKey(i.invoice_number) === "INV-" + m[1])) {
-      const ref = codeKey(inv.reference_number);
-      const so = ref.match(/SO-?(\d+)/);
-      if (so) await bySoNumber(`SO-${so[1]}`);
+      const so = codeKey(inv.reference_number).match(/SO-?(\d+)/);
+      if (so) await bySoDigits(so[1], `SO-${so[1]}`);
     }
   }
   return out;
