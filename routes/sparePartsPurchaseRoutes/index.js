@@ -356,6 +356,14 @@ router.get("/orders", VIEW, async (req, res, next) => {
       const rx = new RegExp(escapeRegex(search), "i");
       base.$or = [{ sku: rx }, { productName: rx }, { orderNo: rx }, { supplier: rx }, { tracking: rx }, { batchNo: rx }, { note: rx }, { requestedFor: rx }];
     }
+    // The Purchase Order page's second box (user ask 2026-12-16): SKU, order
+    // no or tracking only — the page sends it without a category, so it
+    // finds the line in any list; `search` above stays the keyword box.
+    const code = str(q.code);
+    if (code) {
+      const rx = new RegExp(escapeRegex(code), "i");
+      base.$and = [{ $or: [{ sku: rx }, { orderNo: rx }, { tracking: rx }] }];
+    }
     const match = { ...base };
     // "remainder" (user ask 2026-12-02) = a PENDING line split off a short
     // shipment (splitFrom = the original SP no). With splitRemainder=1 (the
@@ -376,7 +384,7 @@ router.get("/orders", VIEW, async (req, res, next) => {
     if (asked.includes("pendingOld")) statusConds.push({ status: "pending", splitFrom: { $in: [null, ""] }, createdAt: { $lt: weekAgo } });
     if (asked.includes("pendingNew")) statusConds.push({ status: "pending", splitFrom: { $in: [null, ""] }, createdAt: { $gte: weekAgo } });
     if (statusConds.length === 1) Object.assign(match, statusConds[0]);
-    else if (statusConds.length) match.$and = [{ $or: statusConds }];
+    else if (statusConds.length) match.$and = [...(match.$and || []), { $or: statusConds }];
     else if (String(q.open) === "1") match.status = { $in: OPEN };
     const dir = String(q.sort) === "oldest" ? 1 : -1;
 
