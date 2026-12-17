@@ -68,6 +68,9 @@ const METRIC_SET = new Set(METRIC_KEYS);
 const OFFLINE_SALE_SCOPES = {
   // InFlow counter trade, posted as a recurring adjustment.
   "Inflow Recurring Adjustment": "inflow",
+  // InFlow orders picked on the dashboard's pick page (2026-12-17) — the
+  // new picking system that replaces the recurring adjustment.
+  "Inflow Sales Order": "inflow",
   // Parts used by the workshop.
   "iMobile Repair Team": "repair",
   // Accessories sold through the Neto storefront.

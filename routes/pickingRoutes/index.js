@@ -16,6 +16,9 @@
 //
 //   GET  /picking/find?code=&source= the orders a scanned / typed code points at
 //   POST /picking/inflow-order       keep an order fetched from the office InFlow server
+//   POST /picking/records/:id/zoho-adjust   retry a submitted InFlow pick's Zoho stock adjustment
+//   (InFlow submit, 2026-12-17: deducts the picked stock in Zoho — reason
+//   "Inflow Sales Order", see adjustInflowPick)
 //   (on hold, 2026-12-17: POST /progress with hold: true puts an unfinished
 //   pick on hold — kept, unlocked; /start then answers "held" to a colleague,
 //   who takes it over (takeOver: <its _id>) or starts over (fresh: true))
@@ -54,12 +57,13 @@ var router = express.Router();
 const { ObjectId } = require("mongodb");
 const { connectToDatabase } = require("../../utils/mongodb");
 const { requirePermission } = require("../../middleware/auth");
-const { handleZohoInventoryRequest } = require("../../utils/zohoRequest");
+const { handleZohoInventoryRequest, handleZohoInventoryPostRequest } = require("../../utils/zohoRequest");
 const { imageUrlFromId } = require("../../utils/productImage");
 
 const PICK = requirePermission("pick:order:pick");
 const VIEW = requirePermission("pick:record:view");
 const RELEASE = requirePermission("pick:record:release");
+const ADJUST = requirePermission("pick:record:adjust");
 const PICKS = "imb_pick_records";
 const INFLOW_ORDERS = "inflow_salesorders";
 // InFlow orders from the office InFlow server (2026-12-17): that server is
@@ -726,6 +730,125 @@ router.post("/discard", PICK, async (req, res) => {
 // a re-sent submit (flaky Wi-Fi) land once. The record opened by /start is
 // finished in place (its server start time stays); a pick with no record
 // (started before 2026-12-16) is written new with the device's start time.
+// ── Zoho stock for submitted InFlow picks (2026-12-17) ─────────────────
+// User: "after submitting an InFlow order, create an inventory adjustment for
+// all linked active items in Zoho Inventory to deduct the stock quantity;
+// reason Inflow Sales Order, the order number in the note". It replaces the
+// old picking system's "Inflow Recurring Adjustment".
+// - linked active item = the line's SKU in the stock register (exact, or the
+//   same letters in another case) with a Zoho itemId and active: true
+// - quantity = what was PICKED (a short line deducts only what left)
+// - a later pick of the same order deducts only what is more than the
+//   order's earlier adjustments (never adds stock back)
+// - the result is kept on the pick record (zohoAdjustment); a failure never
+//   undoes the submit — a supervisor retries from Pick Records
+const ADJUSTMENT_REASON = "Inflow Sales Order";
+const ADJUST_WAIT_MS = 25 * 1000;     // the PDA waits this long for the answer
+const ADJUST_STALE_MS = 10 * 60 * 1000; // a "pending" older than this may be retried
+const ZOHO_ORG_ID = "746138234";
+let zohoPost = handleZohoInventoryPostRequest; // replaced in tests
+
+async function planAdjustment(d, rec) {
+  // register rows for the picked SKUs: exact first, then any case
+  const picked = (rec.lines || []).filter((l) => Number(l.picked) > 0);
+  const skus = [...new Set(picked.map((l) => clean(l.sku)).filter(Boolean))];
+  const rows = skus.length
+    ? await d.collection(STOCK_ITEMS)
+        .find({ sku: { $in: skus } }, { projection: { sku: 1, itemId: 1, active: 1, name: 1 }, collation: { locale: "en", strength: 2 } })
+        .toArray()
+    : [];
+  const exact = new Map(rows.map((r) => [String(r.sku), r]));
+  const anyCase = new Map();
+  for (const r of rows) if (!anyCase.has(codeKey(r.sku))) anyCase.set(codeKey(r.sku), r);
+
+  // already deducted for this order by its earlier picks
+  const earlier = await d.collection(PICKS)
+    .find({ source: rec.source, orderId: rec.orderId, _id: { $ne: rec._id }, "zohoAdjustment.status": "done" }, { projection: { "zohoAdjustment.lines": 1 } })
+    .toArray();
+  const done = new Map();
+  for (const p of earlier) for (const l of p.zohoAdjustment.lines || []) done.set(l.itemId, (done.get(l.itemId) || 0) + Number(l.qty || 0));
+
+  const byItem = new Map();
+  const skipped = [];
+  for (const l of picked) {
+    const sku = clean(l.sku);
+    const it = sku ? exact.get(sku) || anyCase.get(codeKey(sku)) : null;
+    const why = !sku ? "No SKU" : !it ? "Not in the stock register" : !it.itemId ? "No Zoho item" : it.active !== true ? "Inactive in Zoho" : "";
+    if (why) { skipped.push({ sku, name: l.name, qty: Number(l.picked), why }); continue; }
+    const cur = byItem.get(it.itemId) || { itemId: it.itemId, sku: it.sku, name: it.name || l.name, qty: 0 };
+    cur.qty += Number(l.picked);
+    byItem.set(it.itemId, cur);
+  }
+  const lines = [];
+  for (const x of byItem.values()) {
+    const left = x.qty - (done.get(x.itemId) || 0);
+    if (left > 0) lines.push({ ...x, qty: left });
+    else skipped.push({ sku: x.sku, name: x.name, qty: x.qty, why: "Already deducted by an earlier pick" });
+  }
+  return { lines, skipped };
+}
+
+// Claims the record (so a repeated submit or two retries can't post twice),
+// posts the adjustment and stores the outcome. Never throws.
+async function adjustInflowPick(d, recId, by) {
+  const now = new Date();
+  const claim = await d.collection(PICKS).findOneAndUpdate(
+    {
+      _id: recId,
+      source: "inflow",
+      status: SUBMITTED,
+      $or: [
+        { zohoAdjustment: { $exists: false } },
+        { "zohoAdjustment.status": "failed" },
+        { "zohoAdjustment.status": "pending", "zohoAdjustment.at": { $lt: new Date(+now - ADJUST_STALE_MS) } },
+      ],
+    },
+    { $set: { zohoAdjustment: { status: "pending", at: now, by } } },
+    { returnDocument: "after" },
+  );
+  const rec = claim && (claim.value !== undefined ? claim.value : claim);
+  if (!rec || !rec._id) {
+    const cur = await d.collection(PICKS).findOne({ _id: recId }, { projection: { zohoAdjustment: 1 } });
+    return (cur && cur.zohoAdjustment) || null;
+  }
+  let out;
+  try {
+    const { lines, skipped } = await planAdjustment(d, rec);
+    if (!lines.length) {
+      out = { status: "skipped", message: "Nothing to deduct in Zoho", skipped };
+    } else {
+      const payload = {
+        date: melbourneDay(rec.submittedAt ? new Date(rec.submittedAt) : now),
+        reason: ADJUSTMENT_REASON,
+        description: rec.orderNumber,
+        adjustment_type: "quantity",
+        line_items: lines.map((l) => ({ item_id: l.itemId, quantity_adjusted: -l.qty })),
+      };
+      const resp = await zohoPost(`https://www.zohoapis.com/inventory/v1/inventoryadjustments?organization_id=${ZOHO_ORG_ID}`, payload);
+      const adj = resp && resp.inventory_adjustment;
+      if (adj && adj.inventory_adjustment_id) {
+        out = { status: "done", id: String(adj.inventory_adjustment_id), number: adj.reference_number || "", lines, skipped };
+      } else {
+        const z = (resp && (resp.error || resp)) || {};
+        const msg = clean(z.message || (typeof z === "string" ? z : "") || "Zoho did not return an adjustment");
+        out = { status: "failed", error: msg.slice(0, 300), lines, skipped };
+      }
+    }
+  } catch (e) {
+    out = { status: "failed", error: clean((e && e.message) || e).slice(0, 300) };
+  }
+  out = { ...out, at: new Date(), by };
+  await d.collection(PICKS).updateOne({ _id: rec._id }, { $set: { zohoAdjustment: out } });
+  if (out.status === "failed") console.error(`Pick ${rec.orderNumber}: Zoho adjustment failed — ${out.error}`);
+  return out;
+}
+
+// the PDA waits a while; a slow Zoho finishes in the background
+function adjustWithin(d, recId, by) {
+  const job = adjustInflowPick(d, recId, by);
+  return Promise.race([job, new Promise((r) => setTimeout(() => r({ status: "pending" }), ADJUST_WAIT_MS))]);
+}
+
 router.post("/submit", PICK, async (req, res) => {
   try {
     const b = req.body || {};
@@ -775,16 +898,19 @@ router.post("/submit", PICK, async (req, res) => {
       device: clean(req.get("user-agent")).slice(0, 200),
     };
 
-    if (existing) {
-      if (fields.heldMs === undefined) delete fields.heldMs;
-      await d.collection(PICKS).updateOne({ _id: existing._id, status: PICKING }, { $set: fields, $unset: { heldAt: "", heldBy: "" } });
-      const record = await d.collection(PICKS).findOne({ _id: existing._id });
-      return res.json({ success: true, record });
-    }
     if (fields.heldMs === undefined) delete fields.heldMs;
-    const doc = { ...(clientId ? { clientId } : {}), source: r.order.source, orderId: r.order.id, picker: actor(req), startedAt, ...fields };
-    const ins = await d.collection(PICKS).insertOne(doc);
-    return res.json({ success: true, record: { ...doc, _id: ins.insertedId } });
+    let id;
+    if (existing) {
+      await d.collection(PICKS).updateOne({ _id: existing._id, status: PICKING }, { $set: fields, $unset: { heldAt: "", heldBy: "" } });
+      id = existing._id;
+    } else {
+      const doc = { ...(clientId ? { clientId } : {}), source: r.order.source, orderId: r.order.id, picker: actor(req), startedAt, ...fields };
+      id = (await d.collection(PICKS).insertOne(doc)).insertedId;
+    }
+    // InFlow: the stock leaves Zoho too (the pick is saved whatever happens)
+    if (r.order.source === "inflow") await adjustWithin(d, id, actor(req));
+    const record = await d.collection(PICKS).findOne({ _id: id });
+    return res.json({ success: true, record });
   } catch (e) {
     if (e && e.user) return res.status(e.status).json({ success: false, message: e.message });
     if (e && e.code === 11000) {
@@ -912,6 +1038,30 @@ router.get("/records", VIEW, async (req, res) => {
   }
 });
 
+// a supervisor retries a failed (or stuck) Zoho adjustment
+router.post("/records/:id/zoho-adjust", ADJUST, async (req, res) => {
+  try {
+    if (!ObjectId.isValid(req.params.id)) return res.status(400).json({ success: false, message: "Bad id" });
+    const d = await db();
+    const _id = new ObjectId(req.params.id);
+    const rec = await d.collection(PICKS).findOne({ _id }, { projection: { source: 1, status: 1, zohoAdjustment: 1 } });
+    if (!rec) return res.status(404).json({ success: false, message: "Pick record not found" });
+    if (rec.source !== "inflow" || rec.status !== SUBMITTED) return res.status(400).json({ success: false, message: "Only submitted InFlow picks deduct Zoho stock" });
+    const a = rec.zohoAdjustment;
+    if (a && a.status === "done") return res.status(409).json({ success: false, message: "Zoho stock was already deducted for this pick" });
+    if (a && a.status === "skipped") return res.status(409).json({ success: false, message: "Nothing to deduct for this pick" });
+    if (a && a.status === "pending" && Date.now() - new Date(a.at) < ADJUST_STALE_MS) {
+      return res.status(409).json({ success: false, message: "The Zoho adjustment is still running — try again in a few minutes" });
+    }
+    await adjustInflowPick(d, _id, actor(req));
+    const record = await d.collection(PICKS).findOne({ _id });
+    return res.json({ success: true, record });
+  } catch (e) {
+    console.error("Pick zoho-adjust error:", e);
+    return res.status(500).json({ success: false, message: "Couldn't retry the Zoho adjustment" });
+  }
+});
+
 router.get("/records/:id", VIEW, async (req, res) => {
   try {
     if (!ObjectId.isValid(req.params.id)) return res.status(400).json({ success: false, message: "Bad id" });
@@ -925,5 +1075,7 @@ router.get("/records/:id", VIEW, async (req, res) => {
   }
 });
 
+// tests: a stand-in for the Zoho POST
+router.__setZohoPost = (fn) => { zohoPost = fn || handleZohoInventoryPostRequest; };
 module.exports = router;
 module.exports._internals = { codeKey, binOf, zohoCandidates, inflowCandidates, loadOrder, withLocations, pickLines, totalsOf, SHORT_REASONS };

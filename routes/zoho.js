@@ -252,6 +252,7 @@ router.post("/salesTotal", async function (req, res, next) {
     const validOfflineReasons = new Set([
       "iMobile Repair Team",
       "Inflow Recurring Adjustment",
+      "Inflow Sales Order", // the pick page's InFlow adjustments (2026-12-17)
     ]);
 
     const resultMap = {};

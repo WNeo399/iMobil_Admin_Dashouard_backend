@@ -786,6 +786,7 @@ const prices = Object.entries(priceListIdMap).reduce((acc, [key, id]) => {
   const VALID_INFLOW_REASONS = new Set([
     "iMobile Repair Team",
     "Inflow Recurring Adjustment",
+    "Inflow Sales Order", // the pick page's InFlow adjustments (2026-12-17)
   ]);
 
   const inflowConfig = {
