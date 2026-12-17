@@ -20,9 +20,11 @@
  * The banners are managed on the dashboard (iMobile Website → Banner): each
  * has a desktop, tablet and mobile image and an optional link. The image is
  * picked by the CONTAINER's width (not the window's), so the carousel also
- * suits a narrower column; its height follows the first banner's image for
- * that device. Hand-written vanilla JS, no build step, rendered in a Shadow
- * DOM so host page CSS can't leak in. Data: GET /widget/bannerCarousel/banners
+ * suits a narrower column; its shape is the standard size for that device
+ * (sent with the banners; the first banner's image when there is none), and
+ * an image of another shape is cropped to fit. Hand-written vanilla JS, no
+ * build step, rendered in a Shadow DOM so host page CSS can't leak in.
+ * Data: GET /widget/bannerCarousel/banners
  *
  * Size limits (Display on the Banner page, sent with the banners): past the
  * max height the carousel stops growing taller and the image is trimmed
@@ -142,7 +144,8 @@
     var root, viewport, track, slides = [], dots = [], live;
     var settleTimer = null, playTimer = null;
     var paused = { hover: false, focus: false, hidden: document.hidden, drag: false, offscreen: false };
-    var ratio = 0; // height / width of the showing device's image
+    var ratio = 0; // height / width of the carousel for the showing device
+    var standard = null; // the standard image size per device, from the feed
     // Size limits: the embed's own attributes win, else the Banner page's
     // settings (last seen ones until the banners arrive).
     var saved0 = readRatios();
@@ -205,6 +208,7 @@
           var st = (d && d.settings) || {};
           lim.maxHeight = opt.maxHeight || st.maxHeight || null;
           lim.maxWidth = opt.maxWidth || st.maxWidth || null;
+          standard = st.standard || null;
           if (!n) {
             clear();
             saveRatios({});
@@ -313,8 +317,13 @@
       device = d;
       root.classList.toggle("mobile", d === "mobile");
 
+      // The standard size's shape (2026-11-18), so the carousel keeps one
+      // shape whatever the order; the first banner's when none is sent.
+      var std = (standard && standard[d]) || {};
       var first = banners[0].images[d] || {};
-      ratio = first.width && first.height ? first.height / first.width : { desktop: 0.3125, tablet: 0.5, mobile: 1 }[d];
+      ratio = std.width && std.height
+        ? std.height / std.width
+        : first.width && first.height ? first.height / first.width : { desktop: 0.3125, tablet: 0.5, mobile: 1 }[d];
       size();
       var saved = readRatios();
       saved[d] = ratio;

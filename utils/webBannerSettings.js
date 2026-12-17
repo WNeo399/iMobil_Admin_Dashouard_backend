@@ -8,15 +8,30 @@
 //              image's shape at any width.
 //   maxWidth   px — the carousel stops growing wider and sits centred.
 //              null = the full width of its spot on the page.
+//   standard   the standard image size per device (fixed, not stored).
 
 const SETTINGS = "imb_web_settings";
 const ID = "bannerCarousel";
+
+// The standard banner image size per device — the sizes of the
+// "Aftermarket Screen Notice" banner (user 2026-11-18: "take the current
+// size … as the standard size"; also the team's 网页海报 templates). The
+// carousel always takes this shape, rather than the first banner's, so it
+// no longer changes with the banner order or when a scheduled banner
+// starts; an image of another shape is cropped to fit (object-fit: cover)
+// and the Banner page warns about it.
+const STANDARD_SIZES = Object.freeze({
+  desktop: Object.freeze({ width: 1920, height: 720 }),
+  tablet: Object.freeze({ width: 850, height: 450 }),
+  mobile: Object.freeze({ width: 420, height: 380 }),
+});
 
 async function getCarouselSettings(db) {
   const doc = await db.collection(SETTINGS).findOne({ _id: ID });
   return {
     maxHeight: (doc && doc.maxHeight) || null,
     maxWidth: (doc && doc.maxWidth) || null,
+    standard: STANDARD_SIZES,
   };
 }
 
@@ -40,7 +55,7 @@ async function saveCarouselSettings(db, body, user) {
     updatedBy: user || null,
   };
   await db.collection(SETTINGS).updateOne({ _id: ID }, { $set: set }, { upsert: true });
-  return { maxHeight: set.maxHeight, maxWidth: set.maxWidth };
+  return { maxHeight: set.maxHeight, maxWidth: set.maxWidth, standard: STANDARD_SIZES };
 }
 
-module.exports = { getCarouselSettings, saveCarouselSettings };
+module.exports = { getCarouselSettings, saveCarouselSettings, STANDARD_SIZES };
