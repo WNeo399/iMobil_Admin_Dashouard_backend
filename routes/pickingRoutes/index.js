@@ -9,10 +9,16 @@
 //   · Zoho Inventory sales orders (SO-95000), also found from a package /
 //     packing slip (P27505) or an invoice (INV-158011, whose reference is
 //     the SO number) — only a sales order prints a barcode;
-//   · InFlow orders in our own inflow_salesorders (SO-003874(PO11316…)),
-//     typed in full or in part.
+//   · InFlow orders from the office InFlow server (2026-12-17): the PDA's
+//     browser fetches them on the office network and posts them to
+//     /inflow-order (the pick page's InFlow switch); the older search of our
+//     own inflow_salesorders (SO-003874(PO11316…)) is still in /find.
 //
-//   GET  /picking/find?code=         the orders a scanned / typed code points at
+//   GET  /picking/find?code=&source= the orders a scanned / typed code points at
+//   POST /picking/inflow-order       keep an order fetched from the office InFlow server
+//   (on hold, 2026-12-17: POST /progress with hold: true puts an unfinished
+//   pick on hold — kept, unlocked; /start then answers "held" to a colleague,
+//   who takes it over (takeOver: <its _id>) or starts over (fresh: true))
 //   GET  /picking/order?source=&id=  one order's lines (with bin locations)
 //   POST /picking/start              open an order to pick: its lines + a NEW pick
 //                                    record (status "picking", started now) — or,
@@ -49,12 +55,20 @@ const { ObjectId } = require("mongodb");
 const { connectToDatabase } = require("../../utils/mongodb");
 const { requirePermission } = require("../../middleware/auth");
 const { handleZohoInventoryRequest } = require("../../utils/zohoRequest");
+const { imageUrlFromId } = require("../../utils/productImage");
 
 const PICK = requirePermission("pick:order:pick");
 const VIEW = requirePermission("pick:record:view");
 const RELEASE = requirePermission("pick:record:release");
 const PICKS = "imb_pick_records";
 const INFLOW_ORDERS = "inflow_salesorders";
+// InFlow orders from the office InFlow server (2026-12-17): that server is
+// only reachable on the office network, so the PDA's browser fetches the
+// order (GET http://192.168.1.132:3000/inflowSales?orderNumber=…) and posts
+// it here; /start and /submit read the copy kept here. _id = the order
+// number (upper case), which is also the pick record's orderId.
+const INFLOW_OFFICE = "imb_pick_inflow_orders";
+const MAX_OFFICE_LINES = 500;
 const STOCK_ITEMS = "imb_stock_items";
 const ZOHO_ORG = "746138234";
 const ZOHO = "https://www.zohoapis.com/inventory/v1";
@@ -74,7 +88,23 @@ const RESUME_MS = 7 * 24 * 3600 * 1000;
 // an open pick locks its order until this long after its last scan / tap
 const LOCK_IDLE_MS = 2 * 3600 * 1000;
 const lastActivity = (r) => Math.max(+new Date(r.startedAt || 0), +new Date(r.progressAt || 0));
-const isLocking = (r, now = Date.now()) => !!r && r.status === PICKING && now - lastActivity(r) < LOCK_IDLE_MS;
+// On hold (2026-12-17, user: an order is put aside for an urgent one, or
+// passed to a colleague): heldAt set, status still "picking" with its
+// progress, but it doesn't lock — whoever opens the order next carries it
+// on (the picker) or takes it over (a colleague), or starts over.
+const isLocking = (r, now = Date.now()) => !!r && r.status === PICKING && !r.heldAt && now - lastActivity(r) < LOCK_IDLE_MS;
+// time on hold so far, for the pick's duration
+const heldMsOf = (r, now = Date.now()) => (Number(r && r.heldMs) || 0) + (r && r.heldAt ? Math.max(0, now - new Date(r.heldAt)) : 0);
+// the payload to carry an open pick on (its own or a taken-over one)
+const carryOf = (rec) => ({
+  _id: rec._id,
+  clientId: rec.clientId,
+  startedAt: rec.startedAt,
+  progressAt: rec.progressAt || null,
+  heldAt: rec.heldAt || null,
+  totals: rec.totals,
+  lines: (rec.lines || []).map((l) => ({ key: l.key, picked: l.picked, reason: l.reason || "", scans: l.scans || [], tapped: l.tapped || 0 })),
+});
 // what the PDA shows about a lock
 const lockInfo = (r) => ({
   _id: r._id,
@@ -82,6 +112,7 @@ const lockInfo = (r) => ({
   since: r.startedAt,
   lastAt: new Date(lastActivity(r)),
   until: new Date(lastActivity(r) + LOCK_IDLE_MS),
+  heldAt: r.heldAt || null,
   totals: r.totals,
 });
 const validClientId = (v) => (/^[A-Za-z0-9_-]{8,64}$/.test(String(v || "")) ? String(v) : null);
@@ -137,7 +168,7 @@ async function lastPicks(d, source, ids) {
       .sort({ submittedAt: -1 })
       .toArray(),
     d.collection(PICKS)
-      .find({ source, orderId, status: PICKING, startedAt: { $gte: new Date(Date.now() - RESUME_MS) } }, { projection: { orderId: 1, picker: 1, startedAt: 1, progressAt: 1, totals: 1, status: 1 } })
+      .find({ source, orderId, status: PICKING, startedAt: { $gte: new Date(Date.now() - RESUME_MS) } }, { projection: { orderId: 1, picker: 1, startedAt: 1, progressAt: 1, totals: 1, status: 1, heldAt: 1 } })
       .sort({ startedAt: -1 })
       .toArray(),
   ]);
@@ -147,7 +178,7 @@ async function lastPicks(d, source, ids) {
     done.get(r.orderId).count += 1;
   }
   const picking = new Map();
-  for (const r of open) if (!picking.has(r.orderId)) picking.set(r.orderId, { by: r.picker, at: r.startedAt, locked: isLocking(r), lastAt: new Date(lastActivity(r)), totals: r.totals });
+  for (const r of open) if (!picking.has(r.orderId)) picking.set(r.orderId, { by: r.picker, at: r.startedAt, locked: isLocking(r), held: !!r.heldAt, lastAt: new Date(lastActivity(r)), totals: r.totals });
   return { done, picking };
 }
 
@@ -236,6 +267,9 @@ async function inflowCandidates(d, up) {
   // "3874" / "SO3874" → SO-003874(…)
   const digits = (up.match(/^(?:SO-?)?0*(\d{3,})$/) || [])[1];
   if (digits) ors.push({ invoiceNumber: new RegExp(`^SO-0*${digits}(?!\\d)`, "i") });
+  // "BS111380" / "BS-111380" → BS_111380
+  const bs = (up.match(/^BS[-_]?0*(\d{3,})$/) || [])[1];
+  if (bs) ors.push({ invoiceNumber: new RegExp(`^BS[-_]?0*${bs}(?!\\d)`, "i") });
   const rows = await d
     .collection(INFLOW_ORDERS)
     .find({ $or: ors, isCreditNote: { $ne: true } }, { projection: { invoiceNumber: 1, customerName: 1, invoiceDate: 1, lineItems: 1 } })
@@ -257,11 +291,14 @@ router.get("/find", PICK, async (req, res) => {
   try {
     const up = codeKey(req.query.code);
     if (!up) return res.status(400).json({ success: false, message: "Scan or type the order number" });
+    // source (2026-12-17): the pick page's Zoho / InFlow switch — InFlow
+    // numbers start with SO- too. None given (an older page) = both.
+    const only = req.query.source === "zoho" || req.query.source === "inflow" ? req.query.source : "";
     const d = await db();
     let zohoError = null;
     const [zoho, inflow] = await Promise.all([
-      zohoCandidates(up).catch((e) => { zohoError = e.message; return []; }),
-      inflowCandidates(d, up),
+      only === "inflow" ? [] : zohoCandidates(up).catch((e) => { zohoError = e.message; return []; }),
+      only === "zoho" ? [] : inflowCandidates(d, up),
     ]);
     const all = zoho.concat(inflow);
     for (const source of ["zoho", "inflow"]) {
@@ -275,13 +312,64 @@ router.get("/find", PICK, async (req, res) => {
       return res.json({
         success: true,
         candidates: [],
-        message: zohoError ? `Zoho couldn't be checked (${zohoError}) and no InFlow order matches ${up}` : `No order found for ${up}`,
+        message: zohoError
+          ? `Zoho couldn't be checked (${zohoError})${only ? "" : ` and no InFlow order matches ${up}`}`
+          : `No ${only === "zoho" ? "Zoho " : only === "inflow" ? "InFlow " : ""}order found for ${up}`,
       });
     }
     return res.json({ success: true, candidates: all, zohoError });
   } catch (e) {
     console.error("Picking find error:", e);
     return res.status(500).json({ success: false, message: "Couldn't look the order up — try again" });
+  }
+});
+
+// ── an order from the office InFlow server ───────────────────────────
+// Body: what the office server answered — { orderNumber, orderDate,
+// lineItems: [{ SKU, Description, QuantityOrdered }] }. Kept (replacing the
+// last copy) for /start and /submit; answers the order as /find would, with
+// its pick status. The lines come from the device here — this server can't
+// reach the office one to check them.
+router.post("/inflow-order", PICK, async (req, res) => {
+  try {
+    const b = req.body || {};
+    const number = clean(b.orderNumber).slice(0, 80);
+    const items = Array.isArray(b.lineItems) ? b.lineItems : null;
+    if (!number || !items) return res.status(400).json({ success: false, message: "Bad InFlow order" });
+    if (items.length > MAX_OFFICE_LINES) return res.status(400).json({ success: false, message: `More than ${MAX_OFFICE_LINES} lines` });
+    // a line's key: its SKU (or name) + which copy of it — stays with the line
+    // if the order is fetched again in another order
+    const seen = new Map();
+    const lines = items.map((l) => {
+      const sku = clean(l && l.SKU).slice(0, 80);
+      const name = clean(l && l.Description).slice(0, 300);
+      const qty = Math.max(0, Math.min(100000, Math.round(Number(l && l.QuantityOrdered) || 0)));
+      const base = codeKey(sku) || codeKey(name).slice(0, 40) || "LINE";
+      const n = (seen.get(base) || 0) + 1;
+      seen.set(base, n);
+      return { key: `${base}#${n}`, sku, name, qty };
+    });
+    // InFlow's own (office) time, sent as if it were UTC: the date as written
+    const date = (String(b.orderDate || "").match(/^\d{4}-\d{2}-\d{2}/) || [""])[0];
+    const id = codeKey(number);
+    const d = await db();
+    await d.collection(INFLOW_OFFICE).updateOne(
+      { _id: id },
+      { $set: { number, date, lines, fetchedAt: new Date(), fetchedBy: actor(req) } },
+      { upsert: true },
+    );
+    const picks = await lastPicks(d, "inflow", [id]);
+    return res.json({
+      success: true,
+      candidate: {
+        source: "inflow", id, number, customer: "", date, status: "", lines: lines.length,
+        lastPick: picks.done.get(id) || null,
+        picking: picks.picking.get(id) || null,
+      },
+    });
+  } catch (e) {
+    console.error("Picking InFlow order error:", e);
+    return res.status(500).json({ success: false, message: "Couldn't keep the InFlow order — try again" });
   }
 });
 
@@ -313,6 +401,15 @@ async function loadOrder(d, source, id) {
       })),
     };
   }
+  // an order from the office InFlow server: the copy the PDA last sent
+  if (source === "inflow" && !/^[a-f0-9]{24}$/i.test(String(id))) {
+    const o = await d.collection(INFLOW_OFFICE).findOne({ _id: codeKey(id) });
+    if (!o) return { error: "Look the InFlow order up again on the office Wi-Fi", status: 404 };
+    return {
+      order: { source, id: o._id, number: o.number, customer: o.customer || "", date: o.date || "", status: "" },
+      lines: o.lines.map((l) => ({ key: l.key, sku: l.sku, name: l.name, qty: l.qty, codes: [codeKey(l.sku)].filter(Boolean) })),
+    };
+  }
   if (source === "inflow") {
     if (!ObjectId.isValid(String(id))) return { error: "Bad order id", status: 400 };
     const o = await d.collection(INFLOW_ORDERS).findOne({ _id: new ObjectId(String(id)) });
@@ -340,16 +437,24 @@ const binOf = (loc) => {
   return m ? m[1].toUpperCase() : "";
 };
 
-// Bin locations from the stock register, then the lines in shelf order:
-// lines with a bin by the bin, then other notes ("N/A", "Discontinue"),
-// then no location at all; the order's own line order breaks ties.
+// Bin locations and photos from the stock register, then the lines in shelf
+// order: lines with a bin by the bin, then other notes ("N/A",
+// "Discontinue"), then no location at all; the order's own line order breaks
+// ties. The photo (2026-12-17) is the website's public URL of the item's main
+// image — no Zoho call; "" = no photo. Not stored on the pick record.
 async function withLocations(d, lines) {
   const skus = [...new Set(lines.map((l) => l.sku).filter(Boolean))];
   const items = skus.length
-    ? await d.collection(STOCK_ITEMS).find({ sku: { $in: skus } }, { projection: { sku: 1, location: 1 } }).toArray()
+    ? await d.collection(STOCK_ITEMS).find({ sku: { $in: skus } }, { projection: { sku: 1, location: 1, imageId: 1 } }).toArray()
     : [];
-  const loc = new Map(items.map((i) => [String(i.sku), clean(i.location)]));
-  lines.forEach((l, i) => { l.location = loc.get(l.sku) || ""; l.bin = binOf(l.location); l.order = i; });
+  const bySku = new Map(items.map((i) => [String(i.sku), i]));
+  lines.forEach((l, i) => {
+    const it = bySku.get(l.sku) || {};
+    l.location = clean(it.location);
+    l.bin = binOf(l.location);
+    l.image = imageUrlFromId(it.imageId) || "";
+    l.order = i;
+  });
   const rank = (l) => (l.bin ? 0 : l.location ? 1 : 2);
   const cmp = (x, y) => x.localeCompare(y, "en", { numeric: true, sensitivity: "base" });
   return lines.sort((a, b) =>
@@ -447,49 +552,59 @@ router.post("/start", PICK, async (req, res) => {
     if (!record) {
       const now = new Date();
       const me = actor(req);
-      // the lock: someone else's open pick of this order
-      const open = await d.collection(PICKS).find({ source: r.order.source, orderId: r.order.id, status: PICKING }).toArray();
-      const holder = open.find((p) => p.picker !== me && isLocking(p, +now));
-      if (holder) {
-        return res.json({ success: true, order: r.order, locked: lockInfo(holder), message: `${holder.picker} is picking ${r.order.number}` });
-      }
-      // someone else's lapsed lock: taken over (their pick can't be submitted any more)
-      const lapsed = open.filter((p) => p.picker !== me).map((p) => p._id);
-      if (lapsed.length) {
-        await d.collection(PICKS).updateMany(
-          { _id: { $in: lapsed }, status: PICKING },
-          { $set: { status: DISCARDED, discardedAt: now, discardNote: `lock lapsed — taken over by ${me}` } },
-        );
-      }
-      const mineOpen = { source: r.order.source, orderId: r.order.id, picker: me, status: PICKING };
-      if (b.fresh === true) {
-        await d.collection(PICKS).updateMany(mineOpen, { $set: { status: DISCARDED, discardedAt: now, discardNote: "started over" } });
-      } else {
-        const prev = await d
-          .collection(PICKS)
-          .find({ ...mineOpen, startedAt: { $gte: new Date(now - RESUME_MS) } })
-          .sort({ startedAt: -1 })
-          .limit(1)
-          .next();
-        if (prev) {
-          const { previousPicks, inProgress } = await orderPicks(d, r.order, prev.clientId);
+      // the order's open pick — at most one (the unique index)
+      const cur = await d.collection(PICKS).find({ source: r.order.source, orderId: r.order.id, status: PICKING }).sort({ startedAt: -1 }).limit(1).next();
+      const carryOn = async (rec, extra) => {
+        const { previousPicks, inProgress } = await orderPicks(d, r.order, rec.clientId);
+        return res.json({
+          success: true,
+          order: r.order,
+          lines,
+          previousPicks,
+          inProgress: inProgress.filter((p) => p.picker !== me),
+          shortReasons: SHORT_REASONS,
+          resumable: carryOf(rec),
+          ...extra,
+        });
+      };
+      if (cur && cur.picker !== me) {
+        // someone else picking it now: locked — show who, nothing is created
+        if (isLocking(cur, +now)) {
+          return res.json({ success: true, order: r.order, locked: lockInfo(cur), message: `${cur.picker} is picking ${r.order.number}` });
+        }
+        // on hold (or idle past the lock): take it over with its progress, or
+        // start over (b.fresh) — the PDA asks which
+        if (b.takeOver && String(b.takeOver) === String(cur._id)) {
+          const taken = await d.collection(PICKS).findOneAndUpdate(
+            { _id: cur._id, status: PICKING, picker: cur.picker },
+            {
+              // progressAt: the new picker's lock starts now
+              $set: { picker: me, heldMs: heldMsOf(cur, +now), progressAt: now },
+              $unset: { heldAt: "", heldBy: "" },
+              $push: { handovers: { from: cur.picker, to: me, at: now } },
+            },
+            { returnDocument: "after" },
+          );
+          const rec = taken && (taken.value !== undefined ? taken.value : taken);
+          if (!rec || !rec._id) return res.status(409).json({ success: false, message: "Someone else just opened this pick — try again" });
+          return carryOn(rec, { takenOver: { from: cur.picker } });
+        }
+        if (b.fresh !== true) {
           return res.json({
             success: true,
             order: r.order,
-            lines,
-            previousPicks,
-            inProgress: inProgress.filter((p) => p.picker !== actor(req)),
-            shortReasons: SHORT_REASONS,
-            resumable: {
-              _id: prev._id,
-              clientId: prev.clientId,
-              startedAt: prev.startedAt,
-              progressAt: prev.progressAt || null,
-              totals: prev.totals,
-              lines: (prev.lines || []).map((l) => ({ key: l.key, picked: l.picked, reason: l.reason || "", scans: l.scans || [], tapped: l.tapped || 0 })),
-            },
+            held: { _id: cur._id, by: cur.picker, startedAt: cur.startedAt, heldAt: cur.heldAt || null, lastAt: new Date(lastActivity(cur)), totals: cur.totals },
+            message: `${cur.picker} has an unfinished pick of ${r.order.number}`,
           });
         }
+        await d.collection(PICKS).updateOne(
+          { _id: cur._id, status: PICKING },
+          { $set: { status: DISCARDED, discardedAt: now, discardNote: `started over by ${me}` } },
+        );
+      } else if (cur) {
+        // the picker's own unfinished pick: carry on (the PDA asks), or start over
+        if (b.fresh !== true) return carryOn(cur);
+        await d.collection(PICKS).updateOne({ _id: cur._id, status: PICKING }, { $set: { status: DISCARDED, discardedAt: now, discardNote: "started over" } });
       }
       const out = pickLines(lines, [], false);
       const totals = totalsOf(out);
@@ -555,19 +670,31 @@ router.post("/progress", PICK, async (req, res) => {
     const clientId = validClientId(b.clientId);
     if (!clientId) return res.status(400).json({ success: false, message: "Bad pick id" });
     const d = await db();
-    const rec = await d.collection(PICKS).findOne({ clientId }, { projection: { status: 1, picker: 1, lines: 1, discardNote: 1 } });
+    const rec = await d.collection(PICKS).findOne({ clientId }, { projection: { status: 1, picker: 1, lines: 1, discardNote: 1, heldAt: 1, heldMs: 1, handovers: 1 } });
     if (!rec) return res.status(404).json({ success: false, message: "Pick not found" });
-    if (rec.picker !== actor(req)) return res.status(403).json({ success: false, message: "Not your pick" });
+    if (rec.picker !== actor(req)) {
+      // a colleague took this pick over: this PDA's copy is dead
+      if ((rec.handovers || []).some((h) => h.from === actor(req))) return res.json({ success: true, ignored: "taken", note: `taken over by ${rec.picker}` });
+      return res.status(403).json({ success: false, message: "Not your pick" });
+    }
     if (rec.status !== PICKING) return res.json({ success: true, ignored: rec.status, note: rec.discardNote || "" });
     const orderLines = (rec.lines || []).map((l) => ({ key: l.key, sku: l.sku, barcode: l.barcode, name: l.name, location: l.location, qty: l.ordered }));
     const out = pickLines(orderLines, b.lines, false);
     const totals = totalsOf(out);
     const now = new Date();
-    await d.collection(PICKS).updateOne(
-      { _id: rec._id, status: PICKING },
-      { $set: { lines: out, totals, complete: totals.short === 0, progressAt: now } },
-    );
-    return res.json({ success: true, at: now, totals });
+    // on hold: b.hold (put on hold now, with these last counts); otherwise
+    // the picker is picking it again
+    const hold = b.hold === true;
+    const set = { lines: out, totals, complete: totals.short === 0, progressAt: now };
+    const update = { $set: set };
+    if (hold) {
+      if (!rec.heldAt) Object.assign(set, { heldAt: now, heldBy: actor(req) });
+    } else if (rec.heldAt) {
+      set.heldMs = heldMsOf(rec, +now);
+      update.$unset = { heldAt: "", heldBy: "" };
+    }
+    await d.collection(PICKS).updateOne({ _id: rec._id, status: PICKING }, update);
+    return res.json({ success: true, at: now, totals, held: hold });
   } catch (e) {
     console.error("Picking progress error:", e);
     return res.status(500).json({ success: false, message: "Couldn't save the progress" });
@@ -607,6 +734,9 @@ router.post("/submit", PICK, async (req, res) => {
     const existing = clientId ? await d.collection(PICKS).findOne({ clientId }) : null;
     if (isSubmitted(existing)) return res.json({ success: true, duplicate: true, record: existing });
     if (existing && existing.picker !== actor(req)) {
+      if ((existing.handovers || []).some((h) => h.from === actor(req))) {
+        return res.status(409).json({ success: false, taken: true, message: `${existing.picker} took this pick over — it can't be submitted here` });
+      }
       return res.status(403).json({ success: false, message: `This pick was started by ${existing.picker}` });
     }
     if (existing && existing.status === DISCARDED) {
@@ -639,15 +769,19 @@ router.post("/submit", PICK, async (req, res) => {
       complete: totals.short === 0,
       submittedAt: now,
       day: melbourneDay(now),
-      durationSec: startedAt ? Math.max(0, Math.round((now - new Date(startedAt)) / 1000)) : null,
+      // time on hold doesn't count (2026-12-17)
+      durationSec: startedAt ? Math.max(0, Math.round((now - new Date(startedAt) - heldMsOf(existing, +now)) / 1000)) : null,
+      heldMs: heldMsOf(existing, +now) || undefined,
       device: clean(req.get("user-agent")).slice(0, 200),
     };
 
     if (existing) {
-      await d.collection(PICKS).updateOne({ _id: existing._id, status: PICKING }, { $set: fields });
+      if (fields.heldMs === undefined) delete fields.heldMs;
+      await d.collection(PICKS).updateOne({ _id: existing._id, status: PICKING }, { $set: fields, $unset: { heldAt: "", heldBy: "" } });
       const record = await d.collection(PICKS).findOne({ _id: existing._id });
       return res.json({ success: true, record });
     }
+    if (fields.heldMs === undefined) delete fields.heldMs;
     const doc = { ...(clientId ? { clientId } : {}), source: r.order.source, orderId: r.order.id, picker: actor(req), startedAt, ...fields };
     const ins = await d.collection(PICKS).insertOne(doc);
     return res.json({ success: true, record: { ...doc, _id: ins.insertedId } });
@@ -759,6 +893,7 @@ router.get("/records", VIEW, async (req, res) => {
     if (req.query.status === "complete") Object.assign(q, SUBMITTED_Q, { complete: true });
     if (req.query.status === "short") Object.assign(q, SUBMITTED_Q, { complete: false });
     if (req.query.status === PICKING || req.query.status === DISCARDED) q.status = req.query.status;
+    if (req.query.status === "held") Object.assign(q, { status: PICKING, heldAt: { $ne: null } });
     const search = clean(req.query.search);
     if (search) {
       const rx = new RegExp(escapeRegex(search), "i");
