@@ -33,7 +33,7 @@
 
 const { connectToDatabase } = require("./mongodb");
 const { handleZohoInventoryRequest } = require("./zohoRequest");
-const { fetchItemDetails, itemLocation, itemCatalogueFields, listFields, ORGANIZATION_ID } = require("./zohoStock");
+const { fetchItemDetails, itemLocation, itemBarcodes, itemCatalogueFields, listFields, ORGANIZATION_ID } = require("./zohoStock");
 const {
   ITEMS,
   openPurchasesBySku,
@@ -199,6 +199,8 @@ async function runStockItemsSync({ log = () => {}, trigger = "schedule" } = {}) 
           sku,
           name,
           location: String(itemLocation(d) || ""),
+          // the maker's barcodes, matched by a scan on the pick page (2026-12-17)
+          barcodes: itemBarcodes(d),
           zohoBrand,
           purchasePrice: num(d.purchase_rate),
           // the main photo picked on Listing → Edit while Zoho's bulk record lags it

@@ -26,6 +26,7 @@ const {
   fetchItemAttributes,
   fetchItemDetails,
   itemLocation,
+  itemBarcodes,
   itemCatalogueFields,
   fetchItemListFields,
   fetchWindowRows,
@@ -390,6 +391,8 @@ async function main() {
       // hours behind a move (the live page showed 4 of 35 iPad screens on a
       // different shelf from the register on 2026-09-22).
       location: String(itemLocation(d) || a.Location || ""),
+      // the maker's barcodes, matched by a scan on the pick page (2026-12-17)
+      barcodes: itemBarcodes(d),
       preferVendor: String(a["Prefer Vendor"] || ""),
       zohoBrand: String(a.Brand || ""),
       purchasePrice: num(a["Purchase Price"]),

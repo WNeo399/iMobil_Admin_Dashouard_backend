@@ -107,7 +107,11 @@ const carryOf = (rec) => ({
   progressAt: rec.progressAt || null,
   heldAt: rec.heldAt || null,
   totals: rec.totals,
-  lines: (rec.lines || []).map((l) => ({ key: l.key, picked: l.picked, reason: l.reason || "", scans: l.scans || [], tapped: l.tapped || 0 })),
+  lines: (rec.lines || []).map((l) => ({
+    key: l.key, picked: l.picked, reason: l.reason || "", scans: l.scans || [], tapped: l.tapped || 0,
+    // a line not on the order travels whole: the order can't rebuild it
+    ...(l.extra ? { extra: true, sku: l.sku, name: l.name, location: l.location || "" } : {}),
+  })),
 });
 // what the PDA shows about a lock
 const lockInfo = (r) => ({
@@ -291,6 +295,40 @@ async function inflowCandidates(d, up) {
   }));
 }
 
+// What a scanned code is, when it matches no line on the order (2026-12-17):
+// the register's item with that SKU or barcode, exact (case ignored; an
+// EAN-13 read with or without its leading 0), so the picker hears which
+// wrong item they hold. Never a partial or name match — the old picking
+// system's LIKE '%code%' could name an unrelated item.
+router.get("/lookup", PICK, async (req, res) => {
+  try {
+    const code = clean(req.query.code).slice(0, 80);
+    if (code.length < 3) return res.json({ success: true, items: [] });
+    // as scanned, upper / lower case, and a numeric code with 0 to 6 leading
+    // zeros (UPC-A 12 digits = EAN-13 with a 0) — plain $in, so the indexes serve it
+    const forms = new Set([code, code.toUpperCase(), code.toLowerCase()]);
+    if (/^\d{8,14}$/.test(code)) {
+      const bare = code.replace(/^0+/, "");
+      for (let n = bare.length; n <= 14; n++) forms.add(bare.padStart(n, "0"));
+    }
+    const list = [...forms];
+    const d = await db();
+    const proj = { projection: { _id: 0, sku: 1, name: 1, location: 1, imageId: 1 } };
+    let items = await d.collection(STOCK_ITEMS)
+      .find({ active: true, $or: [{ sku: { $in: list } }, { barcodes: { $in: list } }] }, proj)
+      .limit(5)
+      .toArray();
+    // a mixed-case SKU typed in another case ("16257-incell" → 16257-Incell)
+    if (!items.length) {
+      items = await d.collection(STOCK_ITEMS).find({ active: true, sku: code }, proj).collation({ locale: "en", strength: 2 }).limit(5).toArray();
+    }
+    return res.json({ success: true, items: items.map((i) => ({ sku: i.sku, name: i.name || "", location: clean(i.location), image: imageUrlFromId(i.imageId) || "" })) });
+  } catch (e) {
+    console.error("Picking lookup error:", e);
+    return res.status(500).json({ success: false, message: "Lookup failed" });
+  }
+});
+
 router.get("/find", PICK, async (req, res) => {
   try {
     const up = codeKey(req.query.code);
@@ -449,11 +487,17 @@ const binOf = (loc) => {
 async function withLocations(d, lines) {
   const skus = [...new Set(lines.map((l) => l.sku).filter(Boolean))];
   const items = skus.length
-    ? await d.collection(STOCK_ITEMS).find({ sku: { $in: skus } }, { projection: { sku: 1, location: 1, imageId: 1 } }).toArray()
+    ? await d.collection(STOCK_ITEMS).find({ sku: { $in: skus } }, { projection: { sku: 1, location: 1, imageId: 1, barcodes: 1 } }).toArray()
     : [];
   const bySku = new Map(items.map((i) => [String(i.sku), i]));
   lines.forEach((l, i) => {
     const it = bySku.get(l.sku) || {};
+    // the maker's barcodes from the register (Zoho's "Barcode" field,
+    // 2026-12-17): a scan of the box's EAN finds the line, matched exactly
+    // on the PDA — no lookup per scan. Kept apart from `codes`, whose
+    // plain-SKU fallback ("16269" → "16269-INCELL") must not reach them.
+    l.barcodes = [...new Set((it.barcodes || []).map(codeKey).filter((c) => c && !l.codes.includes(c)))];
+    if (!l.barcode && l.barcodes.length) l.barcode = (it.barcodes || [])[0];
     l.location = clean(it.location);
     l.bin = binOf(l.location);
     l.image = imageUrlFromId(it.imageId) || "";
@@ -487,22 +531,30 @@ router.get("/order", PICK, async (req, res) => {
 // The order's lines (authoritative names / quantities) + what the device
 // says was picked. strict (submit): an impossible count or a short line
 // without a reason is refused; otherwise (progress) counts are clamped.
+// More than ordered is allowed (user 2026-12-17): `over` says by how much.
+const scansOf = (s) => (Array.isArray(s.scans) ? s.scans : [])
+  .slice(0, MAX_SCANS_PER_LINE)
+  .map((x) => ({ at: new Date(x && x.at), code: clean(x && x.code).slice(0, 80) }))
+  .filter((x) => !isNaN(x.at));
+const MAX_EXTRA_LINES = 50;
+const MAX_EXTRA_QTY = 9999;
+
 function pickLines(orderLines, sentLines, strict) {
-  const sent = new Map((Array.isArray(sentLines) ? sentLines : []).map((l) => [String(l && l.key), l || {}]));
-  return orderLines.map((l) => {
+  const list = Array.isArray(sentLines) ? sentLines : [];
+  // an entry marked extra never counts for an order line, whatever its key
+  const sent = new Map(list.filter((l) => !(l && l.extra === true)).map((l) => [String(l && l.key), l || {}]));
+  const out = orderLines.map((l) => {
     const s = sent.get(l.key) || {};
     let picked = Math.round(Number(s.picked) || 0);
-    if (picked < 0 || picked > l.qty) {
+    if (picked < 0 || picked > l.qty + MAX_EXTRA_QTY) {
       if (strict) throw userError(`${l.sku || l.name}: picked ${picked} of ${l.qty}`);
-      picked = Math.min(Math.max(picked, 0), l.qty);
+      picked = Math.min(Math.max(picked, 0), l.qty + MAX_EXTRA_QTY);
     }
-    const short = l.qty - picked;
+    const short = Math.max(0, l.qty - picked);
+    const over = Math.max(0, picked - l.qty);
     const reason = short ? clean(s.reason).slice(0, 120) : "";
     if (strict && short && !reason) throw userError(`${l.sku || l.name}: say why ${short} ${short === 1 ? "is" : "are"} short`);
-    const scans = (Array.isArray(s.scans) ? s.scans : [])
-      .slice(0, MAX_SCANS_PER_LINE)
-      .map((x) => ({ at: new Date(x && x.at), code: clean(x && x.code).slice(0, 80) }))
-      .filter((x) => !isNaN(x.at));
+    const scans = scansOf(s);
     return {
       key: l.key,
       sku: l.sku,
@@ -512,21 +564,72 @@ function pickLines(orderLines, sentLines, strict) {
       ordered: l.qty,
       picked,
       short,
+      ...(over ? { over } : {}),
       reason,
       scanned: scans.length,
       tapped: Math.max(0, Math.round(Number(s.taps) || 0)),
       scans,
     };
   });
+  // Items scanned that are NOT on the order (user 2026-12-17): a line of
+  // their own, ordered 0, as the PDA counted them — the PDA named them from
+  // the register (GET /lookup). Shown like a short line; never deducted in
+  // Zoho (planAdjustment). A line taken back to 0 is dropped.
+  const own = new Set(orderLines.map((l) => l.key));
+  const seen = new Set();
+  for (const s of list) {
+    if (!s || s.extra !== true) continue;
+    const key = clean(s.key).slice(0, 100);
+    if (!key || own.has(key) || seen.has(key)) continue;
+    let picked = Math.round(Number(s.picked) || 0);
+    if (picked <= 0) continue;
+    const sku = clean(s.sku).slice(0, 80);
+    if (picked > MAX_EXTRA_QTY) {
+      if (strict) throw userError(`${sku || "An item not on the order"}: picked ${picked}`);
+      picked = MAX_EXTRA_QTY;
+    }
+    if (seen.size >= MAX_EXTRA_LINES) {
+      if (strict) throw userError(`More than ${MAX_EXTRA_LINES} items not on the order`);
+      break;
+    }
+    seen.add(key);
+    const scans = scansOf(s);
+    out.push({
+      key,
+      extra: true,
+      sku,
+      name: clean(s.name).slice(0, 300),
+      location: clean(s.location).slice(0, 120),
+      ordered: 0,
+      picked,
+      short: 0,
+      reason: "",
+      scanned: scans.length,
+      tapped: Math.max(0, Math.round(Number(s.taps) || 0)),
+      scans,
+    });
+  }
+  return out;
 }
 
-const totalsOf = (lines) => ({
-  lines: lines.length,
-  ordered: lines.reduce((n, l) => n + l.ordered, 0),
-  picked: lines.reduce((n, l) => n + l.picked, 0),
-  short: lines.reduce((n, l) => n + l.short, 0),
-  shortLines: lines.filter((l) => l.short).length,
-});
+// the order's own lines make the counts; what was picked beyond them is
+// counted apart — more than ordered (over / overLines) and items not on the
+// order (extra / extraLines) — so "12 of 12 picked" stays true
+const totalsOf = (all) => {
+  const lines = all.filter((l) => !l.extra);
+  const extra = all.filter((l) => l.extra);
+  return {
+    lines: lines.length,
+    ordered: lines.reduce((n, l) => n + l.ordered, 0),
+    picked: lines.reduce((n, l) => n + Math.min(l.picked, l.ordered), 0),
+    short: lines.reduce((n, l) => n + l.short, 0),
+    shortLines: lines.filter((l) => l.short).length,
+    over: lines.reduce((n, l) => n + (l.over || 0), 0),
+    overLines: lines.filter((l) => l.over).length,
+    extra: extra.reduce((n, l) => n + l.picked, 0),
+    extraLines: extra.length,
+  };
+};
 
 // ── start a pick ─────────────────────────────────────────────────────
 // Body: { clientId, source, id, fresh }. Loads the order (one Zoho read) and
@@ -682,7 +785,8 @@ router.post("/progress", PICK, async (req, res) => {
       return res.status(403).json({ success: false, message: "Not your pick" });
     }
     if (rec.status !== PICKING) return res.json({ success: true, ignored: rec.status, note: rec.discardNote || "" });
-    const orderLines = (rec.lines || []).map((l) => ({ key: l.key, sku: l.sku, barcode: l.barcode, name: l.name, location: l.location, qty: l.ordered }));
+    // the order's lines from the record; items not on the order come from the PDA
+    const orderLines = (rec.lines || []).filter((l) => !l.extra).map((l) => ({ key: l.key, sku: l.sku, barcode: l.barcode, name: l.name, location: l.location, qty: l.ordered }));
     const out = pickLines(orderLines, b.lines, false);
     const totals = totalsOf(out);
     const now = new Date();
@@ -737,7 +841,9 @@ router.post("/discard", PICK, async (req, res) => {
 // old picking system's "Inflow Recurring Adjustment".
 // - linked active item = the line's SKU in the stock register (exact, or the
 //   same letters in another case) with a Zoho itemId and active: true
-// - quantity = what was PICKED (a short line deducts only what left)
+// - quantity = what was PICKED (a short line deducts only what left), up to
+//   the ordered quantity: more than ordered, and items not on the order, are
+//   listed as not deducted (2026-12-17)
 // - a later pick of the same order deducts only what is more than the
 //   order's earlier adjustments (never adds stock back)
 // - the result is kept on the pick record (zohoAdjustment); a failure never
@@ -750,7 +856,17 @@ let zohoPost = handleZohoInventoryPostRequest; // replaced in tests
 
 async function planAdjustment(d, rec) {
   // register rows for the picked SKUs: exact first, then any case
-  const picked = (rec.lines || []).filter((l) => Number(l.picked) > 0);
+  // items not on the order are not deducted: the order doesn't sell them
+  // (they show as skipped, so Pick Records says so)
+  const picked = (rec.lines || []).filter((l) => Number(l.picked) > 0 && !l.extra);
+  const notOnOrder = (rec.lines || []).filter((l) => Number(l.picked) > 0 && l.extra)
+    .map((l) => ({ sku: clean(l.sku), name: l.name, qty: Number(l.picked), why: "Not on the order" }));
+  // more than ordered: the order sells what it lists, the rest is not deducted
+  const sold = (l) => (l.ordered == null ? Number(l.picked) : Math.min(Number(l.picked), Number(l.ordered)));
+  for (const l of picked) {
+    const over = Number(l.picked) - sold(l);
+    if (over > 0) notOnOrder.push({ sku: clean(l.sku), name: l.name, qty: over, why: "More than ordered" });
+  }
   const skus = [...new Set(picked.map((l) => clean(l.sku)).filter(Boolean))];
   const rows = skus.length
     ? await d.collection(STOCK_ITEMS)
@@ -769,14 +885,14 @@ async function planAdjustment(d, rec) {
   for (const p of earlier) for (const l of p.zohoAdjustment.lines || []) done.set(l.itemId, (done.get(l.itemId) || 0) + Number(l.qty || 0));
 
   const byItem = new Map();
-  const skipped = [];
+  const skipped = [...notOnOrder];
   for (const l of picked) {
     const sku = clean(l.sku);
     const it = sku ? exact.get(sku) || anyCase.get(codeKey(sku)) : null;
     const why = !sku ? "No SKU" : !it ? "Not in the stock register" : !it.itemId ? "No Zoho item" : it.active !== true ? "Inactive in Zoho" : "";
-    if (why) { skipped.push({ sku, name: l.name, qty: Number(l.picked), why }); continue; }
+    if (why) { skipped.push({ sku, name: l.name, qty: sold(l), why }); continue; }
     const cur = byItem.get(it.itemId) || { itemId: it.itemId, sku: it.sku, name: it.name || l.name, qty: 0 };
-    cur.qty += Number(l.picked);
+    cur.qty += sold(l);
     byItem.set(it.itemId, cur);
   }
   const lines = [];

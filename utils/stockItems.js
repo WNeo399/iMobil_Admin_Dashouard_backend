@@ -297,6 +297,8 @@ async function ensureIndexes(db) {
   // The Stock Monitoring list asks for a collection's rows by its title.
   await c.createIndex({ active: 1, collections: 1 });
   await c.createIndex({ active: 1, accessoryCollections: 1 });
+  // the pick page names a scanned barcode that is on no line (2026-12-17)
+  await c.createIndex({ barcodes: 1 });
 }
 
 module.exports = {

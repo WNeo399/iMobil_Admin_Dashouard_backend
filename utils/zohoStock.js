@@ -213,6 +213,24 @@ function itemCustomField(item, label) {
   return v == null ? "" : String(v).trim();
 }
 
+// The item's barcodes, out of Zoho's "Barcode" custom field (2026-12-17, for
+// picking: a scan of the maker's barcode finds the line). On 2026-12-17 the
+// field held 1,462 EAN/UPC codes, 58 values with several codes or a "P/N:"
+// prefix ("586104667129,586104667121", "P/N:661-22294"), Samsung part
+// numbers (GH82-…), 1,023 "N/A" and 7 shelf locations typed in by mistake
+// ("A1-E3-L1"). The last two are dropped. [] when none.
+const BIN_LIKE = /^[A-Z]\d+-[A-Z0-9]+-L\d+/i;
+function cleanBarcodes(v) {
+  const out = [];
+  for (let c of String(v == null ? "" : v).split(/[,;|\s]+/)) {
+    c = c.replace(/^P\/?N:/i, "").trim();
+    if (c.length < 4 || /^(n\/?a|none|null|-+)$/i.test(c) || BIN_LIKE.test(c)) continue;
+    if (!out.some((x) => x.toUpperCase() === c.toUpperCase())) out.push(c.slice(0, 60));
+  }
+  return out.slice(0, 10);
+}
+const itemBarcodes = (item) => cleanBarcodes(itemCustomField(item, "Barcode"));
+
 // The catalogue fields kept on the Zoho item as custom fields (imported
 // 2026-09-22 from the classification review — Zoho is the catalogue of
 // record for these): what the part is, its grade, and the devices it fits.
@@ -560,6 +578,8 @@ module.exports = {
   fetchItemDetails,
   itemLocation,
   itemCustomField,
+  cleanBarcodes,
+  itemBarcodes,
   itemCatalogueFields,
   fetchItemListFields,
   listFields,
