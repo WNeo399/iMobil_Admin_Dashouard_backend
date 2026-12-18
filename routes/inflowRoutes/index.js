@@ -550,6 +550,115 @@ router.put("/salesorders/:id/invoice-number", CREATE, async (req, res) => {
   }
 });
 
+// ── PUT /inflow/salesorders/:id/prices ──────────────────────────────
+// Line prices of an UNPAID order (user 2026-12-18): no payment or credit of
+// any kind recorded, not a credit note. Body: { lines: [{ index, sku,
+// unitPrice }], includeTax }. index = the line's position in lineItems; its
+// sku must still match (the lines may have changed since the page loaded).
+// A changed line's subTotal becomes qty × price; the order subtotal moves by
+// the lines' difference (an order-level discount from InFlow stays); GST is
+// 10% of the new subtotal when includeTax, else 0. Each edit is kept in
+// priceEdits. An InFlow order's own PDF keeps its old prices, and a repeat
+// webhook from InFlow replaces the lines again.
+const MAX_UNIT_PRICE = 1000000;
+router.put("/salesorders/:id/prices", CREATE, async (req, res) => {
+  try {
+    if (!ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ success: false, message: "Bad id" });
+    }
+    const body = req.body || {};
+    const changes = Array.isArray(body.lines) ? body.lines : null;
+    if (!changes) return res.status(400).json({ success: false, message: "No lines given" });
+    if (typeof body.includeTax !== "boolean") {
+      return res.status(400).json({ success: false, message: "Say whether GST is included" });
+    }
+
+    const db = await connectToDatabase();
+    const col = db.collection(ORDERS);
+    const _id = new ObjectId(req.params.id);
+    const order = await col.findOne({ _id });
+    if (!order) return res.status(404).json({ success: false, message: "Not found" });
+    if (num(order.totalAmount) < 0 || order.isCreditNote) {
+      return res.status(400).json({ success: false, message: "A credit note's prices can't be changed here" });
+    }
+    if (num(order.paidAmount) > 0 || (order.payments || []).length) {
+      return res.status(400).json({ success: false, message: "Only an unpaid order's prices can be changed — this one has a payment" });
+    }
+
+    const lines = (order.lineItems || []).map((li) => ({ ...li }));
+    if (changes.length > lines.length) {
+      return res.status(400).json({ success: false, message: "More lines than the order has" });
+    }
+    const seen = new Set();
+    const edited = [];
+    let delta = 0;
+    for (const c of changes) {
+      const index = Number(c && c.index);
+      if (!Number.isInteger(index) || index < 0 || index >= lines.length || seen.has(index)) {
+        return res.status(400).json({ success: false, message: "Bad line" });
+      }
+      seen.add(index);
+      const li = lines[index];
+      if (String((c && c.sku) || "") !== String(li.sku || "")) {
+        return res.status(409).json({ success: false, message: "The order's lines changed — reopen it and try again" });
+      }
+      const raw = c && c.unitPrice;
+      const price = raw === "" || raw == null ? NaN : Number(raw);
+      if (!Number.isFinite(price) || price < 0 || price > MAX_UNIT_PRICE) {
+        return res.status(400).json({ success: false, message: `Line ${index + 1}: the price must be 0 or more` });
+      }
+      const to = round2(price);
+      const from = round2(li.unitPrice);
+      if (to === from) continue;
+      const subTo = round2(num(li.quantity) * to);
+      delta += subTo - round2(li.subTotal);
+      edited.push({ index, sku: li.sku || "", description: li.description || "", quantity: num(li.quantity), from, to, subTotalFrom: round2(li.subTotal), subTotalTo: subTo });
+      li.unitPrice = to;
+      li.subTotal = subTo;
+    }
+
+    const subtotal = round2(num(order.subtotal) + delta);
+    const tax = body.includeTax ? round2(subtotal * 0.1) : 0;
+    const totalAmount = round2(subtotal + tax);
+    if (!edited.length && tax === round2(order.tax)) {
+      return res.json({ success: true, changed: false, subtotal: round2(order.subtotal), tax: round2(order.tax), totalAmount: round2(order.totalAmount) });
+    }
+
+    const now = new Date();
+    const by = (req.user && (req.user.username || req.user.email)) || null;
+    // only while still unpaid and unchanged since it was read (a payment or a
+    // webhook in between refuses the edit rather than overwrite it)
+    const r = await col.updateOne(
+      {
+        _id,
+        updatedAt: order.updatedAt == null ? null : order.updatedAt,
+        paidAmount: { $not: { $gt: 0 } },
+        $or: [{ payments: { $exists: false } }, { payments: { $size: 0 } }],
+      },
+      {
+        $set: { lineItems: lines, subtotal, tax, totalAmount, isCreditNote: totalAmount < 0, updatedAt: now },
+        $push: {
+          priceEdits: {
+            at: now,
+            by,
+            lines: edited,
+            subtotal: { from: round2(order.subtotal), to: subtotal },
+            tax: { from: round2(order.tax), to: tax },
+            totalAmount: { from: round2(order.totalAmount), to: totalAmount },
+          },
+        },
+      },
+    );
+    if (!r.matchedCount) {
+      return res.status(409).json({ success: false, message: "The order changed meanwhile (a payment or an update from InFlow) — reopen it and try again" });
+    }
+    return res.json({ success: true, changed: true, lines: edited.length, subtotal, tax, totalAmount });
+  } catch (e) {
+    console.error("InFlow order prices error:", e);
+    return res.status(500).json({ success: false, message: "Failed to update the prices" });
+  }
+});
+
 // ── GET /inflow/salesorders/:id/credits ─────────────────────────────
 // Credit notes for THIS order's customer that still have credit to apply.
 // available = paidAmount - totalAmount  (credit consumed lowers paidAmount).
