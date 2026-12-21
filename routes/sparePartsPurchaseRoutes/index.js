@@ -131,11 +131,14 @@ const SEA = "海运";
 const CHANNELS = [SEA, "Special Order", "New Product", WARRANTY];
 // A dispatch batch ships by sea (海运) or by air (空运), chosen before it is
 // built (user ask 2026-10-16), and takes only its own kind of line: 海运 =
-// the 海运 category, 空运 = every other one (the analytics split). Batches
+// the 海运 category, 空运 = every other one (the analytics split); Special Orders go on either (2026-12-22). Batches
 // from before then carry no freight — they were all air.
 const FREIGHTS = ["sea", "air"];
 const FREIGHT_LABEL = { sea: SEA, air: "空运" };
 const lineFreight = (rec) => (rec && rec.category === SEA ? "sea" : "air");
+// A Special Order goes on either kind of batch (user ask 2026-12-22: "allow
+// 海运 to dispatch Special Order as well") and keeps its own category there.
+const fitsFreight = (rec, freight) => !freight || (!!rec && rec.category === "Special Order") || lineFreight(rec) === freight;
 const freightError = (rec, freight) =>
   `${rec.sku || rec.orderNo || rec.productName} is a ${FREIGHT_LABEL[lineFreight(rec)]} line — it can't go on a ${FREIGHT_LABEL[freight]} batch`;
 const CATEGORIES = [...CLASSIFICATIONS, ...CHANNELS];
@@ -530,7 +533,7 @@ router.get("/orders/open-lines", BATCH_VIEW, tagInBatches, async (req, res, next
     const search = str(req.query.search);
     const match = { status: { $in: ["ordered", "pending"] } };
     const freight = str(req.query.freight);
-    if (freight === "sea") match.category = SEA;
+    if (freight === "sea") match.category = { $in: [SEA, SPECIAL_ORDER] }; // Special Orders board either kind (2026-12-22)
     else if (freight === "air") match.category = { $ne: SEA };
     if (search) {
       const rx = new RegExp(escapeRegex(search), "i");
@@ -598,10 +601,10 @@ router.get("/orders/lookup", BATCH_VIEW, tagInBatches, async (req, res, next) =>
     const freight = FREIGHTS.includes(str(req.query.freight)) ? str(req.query.freight) : "";
     const db = await connectToDatabase();
     const usable = (list) => list.filter((r) => !exclude.has(String(r._id)) && !awaitsQuote(r)).sort(openFirst);
-    const openOnes = (list) => usable(list).filter((r) => !freight || lineFreight(r) === freight);
+    const openOnes = (list) => usable(list).filter((r) => fitsFreight(r, freight));
     const elsewhere = (list) => {
       if (!freight) return null;
-      const other = usable(list).filter((r) => lineFreight(r) !== freight);
+      const other = usable(list).filter((r) => !fitsFreight(r, freight));
       return other.length ? { freight: lineFreight(other[0]), label: FREIGHT_LABEL[lineFreight(other[0])], count: other.length, orderNo: other[0].orderNo } : null;
     };
     // A line's own number (the Special Order label, user 2026-10-20 — any
@@ -1141,7 +1144,7 @@ router.put("/orders/:id", CREATE, async (req, res, next) => {
 // 海运") ── A line still waiting to ship moves to the other kind of batch.
 // To 海运: its category becomes 海运 and its own category is kept as
 // itemCategory (海运's tab). Back to 空运: it takes that category again (else
-// its item's). The channels (Special Order, New Product, Warranty) ship by air
+// its item's). The channels stay in their own lists: a Special Order is one list and boards a 海运 or 空运 batch as the dispatcher picks (2026-12-22); New Product / Warranty ship by air
 // and stay; a line on a batch (a draft) comes off it first. Either side.
 const FREIGHT_NAME = { sea: "Sea Freight", air: "Air Freight" };
 const FREIGHT_MOVABLE = ["pending", "toConfirm", "ordered", "shortage"];
@@ -1149,6 +1152,7 @@ async function switchFreight(db, rec, to, by) {
   const from = lineFreight(rec);
   if (to === from) return { error: `${rec.orderNo} is already ${FREIGHT_NAME[to]}` };
   if (!FREIGHT_MOVABLE.includes(rec.status)) return { error: `${rec.orderNo} is ${rec.status} — only a line still waiting to ship can switch` };
+  if (from === "air" && rec.category === SPECIAL_ORDER) return { error: `${rec.orderNo} is a Special Order — it stays on the Special Order list and goes on a ${FREIGHT_LABEL.sea} or ${FREIGHT_LABEL.air} batch, whichever you dispatch it with` };
   if (from === "air" && CHANNELS.includes(rec.category)) return { error: `${rec.orderNo} is a ${rec.category} line — it ships by air` };
   const held = ((await inBatchesFor(db, [String(rec._id)])).get(String(rec._id)) || []).filter((b) => ["draft", "shipped"].includes(b.status));
   if (held.length) {
@@ -1922,8 +1926,7 @@ async function draftPayload(db, b, freight) {
   if (rawLines.length > 300) return { error: "Too many lines (max 300)" };
   const parsed = [];
   for (const l of rawLines) {
-    // Special Orders and warranty claims are air lines
-    if (freight === "sea" && l.special === true) return { error: `Special Orders go on a ${FREIGHT_LABEL.air} batch` };
+    // warranty claims are air lines (Special Orders go on either kind since 2026-12-22)
     if (freight === "sea" && l.warranty === true) return { error: `Warranty lines go on a ${FREIGHT_LABEL.air} batch` };
     // A scan that matched no order (user ask 2026-10-13: "leave it as it
     // is for future adjustment"): kept on the draft by SKU with no order
@@ -1998,7 +2001,7 @@ async function draftPayload(db, b, freight) {
     }
     const rec = byId.get(String(p._id));
     if (!rec) return { error: `Order not found: ${p._id}` };
-    if (lineFreight(rec) !== freight) return { error: freightError(rec, freight) };
+    if (!fitsFreight(rec, freight)) return { error: freightError(rec, freight) };
     lines.push({
       orderId: p._id,
       orderNo: rec.orderNo,
@@ -2148,8 +2151,7 @@ async function shipBatch(db, req, b, draft) {
   const extras = [];
   for (const l of rawLines) {
     if (!(l.unmatched === true || l.special === true || !l.orderId)) continue;
-    // Special Orders and warranty claims are air lines
-    if (freight === "sea" && l.special === true) return { error: `Special Orders go on a ${FREIGHT_LABEL.air} batch` };
+    // warranty claims are air lines (Special Orders go on either kind since 2026-12-22)
     if (freight === "sea" && l.warranty === true) return { error: `Warranty lines go on a ${FREIGHT_LABEL.air} batch` };
     if (l.special === true) {
       const productName = str(l.productName).slice(0, 200);
@@ -2203,7 +2205,7 @@ async function shipBatch(db, req, b, draft) {
     if (rec.status !== "ordered" && rec.status !== "pending") {
       return { error: `${rec.sku || rec.orderNo} is ${rec.status}; only ordered or pending lines can ship` };
     }
-    if (lineFreight(rec) !== freight) return { error: freightError(rec, freight) };
+    if (!fitsFreight(rec, freight)) return { error: freightError(rec, freight) };
     if (awaitsQuote(rec)) return { error: `${rec.productName || rec.orderNo}: a ${rec.category} line is quoted and confirmed before it ships` };
     if (rec.status === "pending" && !p.supplier && !rec.supplier && rec.category !== SPECIAL_ORDER && rec.category !== WARRANTY) return { error: `${rec.sku || rec.orderNo} needs a supplier before it ships` };
     // The price may be left off when placing, but every shipped line must
@@ -2222,7 +2224,7 @@ async function shipBatch(db, req, b, draft) {
     for (const x of extras) {
       const facts = x.special ? { category: SPECIAL_ORDER, imageId: null } : await registerFacts(db, x.itemId);
       if (x.warranty) facts.category = WARRANTY; // on the Warranty list, like one added there
-      if (freight === "sea") facts.category = SEA; // came by sea: a 海运 line, like the rest of the batch
+      if (freight === "sea" && !x.special) facts.category = SEA; // came by sea: a 海运 line, like the rest of the batch (a Special Order stays one)
       const { seq: xSeq, no: xNo } = await nextNo(db, "order", "SP", 10001, ORDERS);
       const doc = {
         // a typed Special Order: no quote step (needsQuote false), so it ships in this same pass
