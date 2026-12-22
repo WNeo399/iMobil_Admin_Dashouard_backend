@@ -9,6 +9,8 @@
 //   · Zoho Inventory sales orders (SO-95000), also found from a package /
 //     packing slip (P27505) or an invoice (INV-158011, whose reference is
 //     the SO number) — only a sales order prints a barcode;
+//   · a Zoho invoice with no sales order (2026-12-22, e.g. INV-160161): the
+//     invoice itself is picked — source "zoho", order id "inv-<invoice_id>";
 //   · InFlow orders from the office InFlow server (2026-12-17): the PDA's
 //     browser fetches them on the office network and posts them to
 //     /inflow-order (the pick page's InFlow switch); the older search of our
@@ -76,6 +78,8 @@ const MAX_OFFICE_LINES = 500;
 const STOCK_ITEMS = "imb_stock_items";
 const ZOHO_ORG = "746138234";
 const ZOHO = "https://www.zohoapis.com/inventory/v1";
+// the order id of a Zoho invoice picked as itself: "inv-<invoice_id>"
+const INVOICE_ID_PREFIX = "inv-";
 // user 2026-12-16: "Damaged" out, "Cancelled" in (old picks keep "Damaged")
 const SHORT_REASONS = ["Out of stock", "Cannot find it", "Cancelled", "Not a stock item", "Other"];
 const MAX_SCANS_PER_LINE = 300;
@@ -259,11 +263,25 @@ async function zohoCandidates(up) {
       if (d) await bySoDigits(d, codeKey(p.salesorder_number));
     }
   } else if ((m = up.match(/^INV-?(\d+)$/))) {
-    // an invoice → the SO number in its reference ("SO-96621 | Purchase Order #: …")
+    // an invoice → the SO number in its reference ("SO-96621 | Purchase Order #: …");
+    // an invoice with no sales order (none in the reference, or that SO is
+    // gone) is picked as itself (user 2026-12-22, INV-160161)
     const r = await zget(`/invoices?invoice_number=${encodeURIComponent("INV-" + m[1])}`);
     for (const inv of (r.invoices || []).filter((i) => codeKey(i.invoice_number) === "INV-" + m[1])) {
+      const before = out.length;
       const so = codeKey(inv.reference_number).match(/SO-?(\d+)/);
       if (so) await bySoDigits(so[1], `SO-${so[1]}`);
+      if (out.length === before) {
+        out.push({
+          source: "zoho",
+          kind: "invoice",
+          id: INVOICE_ID_PREFIX + inv.invoice_id,
+          number: inv.invoice_number,
+          customer: inv.customer_name || "",
+          date: inv.date || "",
+          status: inv.status || "",
+        });
+      }
     }
   }
   return out;
@@ -420,6 +438,29 @@ router.post("/inflow-order", PICK, async (req, res) => {
 // what a scan may match (Zoho: the SKU; InFlow: our SKU and the customer's
 // barcode).
 async function loadOrder(d, source, id) {
+  // a Zoho invoice with no sales order, picked as itself (2026-12-22)
+  const invoiceId = source === "zoho" && (String(id).match(/^inv-(\d{6,25})$/) || [])[1];
+  if (invoiceId) {
+    let r;
+    try {
+      r = await zget(`/invoices/${invoiceId}`);
+    } catch (e) {
+      return { error: `Zoho: ${e.message}`, status: 502 };
+    }
+    const inv = r.invoice;
+    if (!inv) return { error: "Invoice not found", status: 404 };
+    if (/void/i.test(inv.status || "")) return { error: `${inv.invoice_number} is void`, status: 409 };
+    return {
+      order: { source, kind: "invoice", id: INVOICE_ID_PREFIX + inv.invoice_id, number: inv.invoice_number, customer: inv.customer_name || "", date: inv.date || "", status: inv.status || "", reference: inv.reference_number || "" },
+      lines: (inv.line_items || []).map((l) => ({
+        key: String(l.line_item_id),
+        sku: clean(l.sku),
+        name: clean(l.name),
+        qty: Math.max(0, Math.round(Number(l.quantity) || 0)),
+        codes: [codeKey(l.sku)].filter(Boolean),
+      })),
+    };
+  }
   if (source === "zoho") {
     if (!/^\d{6,25}$/.test(String(id))) return { error: "Bad order id", status: 400 };
     let r;
