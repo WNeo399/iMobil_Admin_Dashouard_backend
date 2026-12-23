@@ -614,8 +614,9 @@ function pickLines(orderLines, sentLines, strict) {
   });
   // Items scanned that are NOT on the order (user 2026-12-17): a line of
   // their own, ordered 0, as the PDA counted them — the PDA named them from
-  // the register (GET /lookup). Shown like a short line; never deducted in
-  // Zoho (planAdjustment). A line taken back to 0 is dropped.
+  // the register (GET /lookup). Shown like a short line; an InFlow pick
+  // deducts them in Zoho too (planAdjustment, 2026-12-22). A line taken back
+  // to 0 is dropped.
   const own = new Set(orderLines.map((l) => l.key));
   const seen = new Set();
   for (const s of list) {
@@ -883,8 +884,11 @@ router.post("/discard", PICK, async (req, res) => {
 // - linked active item = the line's SKU in the stock register (exact, or the
 //   same letters in another case) with a Zoho itemId and active: true
 // - quantity = what was PICKED (a short line deducts only what left), up to
-//   the ordered quantity: more than ordered, and items not on the order, are
-//   listed as not deducted (2026-12-17)
+//   the ordered quantity: more than ordered is listed as not deducted
+//   (2026-12-17)
+// - items not on the order are deducted too, all that was picked (user
+//   2026-12-22: "it might be a replacement to another item in the same
+//   order" — the replaced line is short, so it isn't deducted)
 // - a later pick of the same order deducts only what is more than the
 //   order's earlier adjustments (never adds stock back)
 // - the result is kept on the pick record (zohoAdjustment); a failure never
@@ -896,14 +900,14 @@ const ZOHO_ORG_ID = "746138234";
 let zohoPost = handleZohoInventoryPostRequest; // replaced in tests
 
 async function planAdjustment(d, rec) {
-  // register rows for the picked SKUs: exact first, then any case
-  // items not on the order are not deducted: the order doesn't sell them
-  // (they show as skipped, so Pick Records says so)
-  const picked = (rec.lines || []).filter((l) => Number(l.picked) > 0 && !l.extra);
-  const notOnOrder = (rec.lines || []).filter((l) => Number(l.picked) > 0 && l.extra)
-    .map((l) => ({ sku: clean(l.sku), name: l.name, qty: Number(l.picked), why: "Not on the order" }));
+  // register rows for the picked SKUs: exact first, then any case.
+  // Items not on the order are deducted in full (2026-12-22, a replacement
+  // for a short line); before that they were skipped as "Not on the order",
+  // which older records still show.
+  const picked = (rec.lines || []).filter((l) => Number(l.picked) > 0);
   // more than ordered: the order sells what it lists, the rest is not deducted
-  const sold = (l) => (l.ordered == null ? Number(l.picked) : Math.min(Number(l.picked), Number(l.ordered)));
+  const sold = (l) => (l.extra || l.ordered == null ? Number(l.picked) : Math.min(Number(l.picked), Number(l.ordered)));
+  const notOnOrder = [];
   for (const l of picked) {
     const over = Number(l.picked) - sold(l);
     if (over > 0) notOnOrder.push({ sku: clean(l.sku), name: l.name, qty: over, why: "More than ordered" });
