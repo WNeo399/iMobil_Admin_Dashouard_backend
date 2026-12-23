@@ -23,12 +23,16 @@
 //
 //   GET  /new-products                      brands + models with coverage (every brand, or ?brand=)
 //   GET  /new-products/models/:id/items     one model's items, every classification
+//   GET  /new-products/catalog              every Device Brand › Series › Compatible Model the register's parts carry (the page's browse list)
+//   GET  /new-products/catalog/items        one of those models' items (?brand=&model=&listingId=)
+//   GET  /new-products/search?q=            parts by name, Compatible Model or SKU
 //   GET  /new-products/model-options        Add Model's Model list: models Zoho has parts for in a brand + series, not on the page yet
 //   POST /new-products/models               add a model (categoryId? = its store category)
 //   PUT  /new-products/models/:id           edit a model (or hide it: active false; categoryId links its store category)
 //   GET  /new-products/next-sku             the next free parts SKU (22xxx) — asks Zoho
 //   GET  /new-products/categories           the store categories to file a new item under (Zoho Commerce)
-//   POST /new-products/items                create one Zoho item for a model + part (+ photos, price lists; or from a draft)
+//   POST /new-products/items                create one Zoho item for a model + part (+ photos, price lists; or from a draft);
+//                                           without a model: brand / deviceBrand + categoryId + compatibleModels (2026-12-23)
 //                                           — or, given `variants`, one product with variants (a Zoho item group)
 //   GET  /new-products/items/:itemId        an existing item as Zoho has it (the Edit item dialog)
 //   PUT  /new-products/items/:itemId        change it: name, quality, classification, category, Compatible Models, selling price (Zoho + register)
@@ -46,6 +50,11 @@
 
 const express = require("express");
 const router = express.Router();
+// any change made on this page drops the cached brands-and-models list (GET /catalog)
+router.use((req, res, next) => {
+  if (req.method !== "GET") res.on("finish", () => dropCatalog());
+  next();
+});
 const { ObjectId } = require("mongodb");
 const { requirePermission } = require("../../middleware/auth");
 const { hasPermission } = require("../../constants/roles");
@@ -54,7 +63,7 @@ const { connectToDatabase } = require("../../utils/mongodb");
 const { TE_SCOPE } = require("../../utils/stockItems");
 const { addCreatedItem } = require("../../utils/stockItemsSync");
 const { refreshToken, handleZohoInventoryRequest, handleZohoInventoryPutRequest } = require("../../utils/zohoRequest");
-const { renameStoreProduct, uploadProductImages } = require("../../utils/zohoCommerce");
+const { commerce, renameStoreProduct, uploadProductImages } = require("../../utils/zohoCommerce");
 const { imageUrlFromId, imageIdOf } = require("../../utils/productImage");
 const { fetchItemDetails } = require("../../utils/zohoStock");
 const { storeImage, removeImage } = require("../../utils/sppImages");
@@ -351,6 +360,200 @@ function oneRowPerProduct(created, seen) {
   }
 }
 
+// ── The page's brands and models, like the Listing Widget ────────────
+// User 2026-12-23: "show all available brand, models like the listing
+// widget". Every Device Brand › Device Series › Compatible Model the
+// register's parts carry (active, not TE — hidden from the store and archived
+// ones too: the team works on those here), each model's part count, and the
+// models on the Listing's own list (imb_spp_new_products) attached by name —
+// their store category link, codes, Edit model. A listed model no part names
+// yet is still shown, in the series its listed siblings sit in. A model's
+// series is the one most of its single-series parts carry (as the widget).
+// Kept two minutes; any change made on this page drops it.
+const CATALOG_TTL = 2 * 60 * 1000;
+const OTHER_MODELS = "Other models";
+let catalogCache = null;
+let catalogBuilding = null;
+function dropCatalog() { catalogCache = null; }
+// the BRANDS key a Device Brand (+ its series) is created as: ASUS = Other › Asus
+function brandKeyOf(deviceBrand, series) {
+  const d = str(deviceBrand).toLowerCase();
+  const keys = Object.keys(BRANDS).filter((k) => BRANDS[k].deviceBrand.toLowerCase() === d);
+  return keys.find((k) => BRANDS[k].onlySeries && BRANDS[k].onlySeries.includes(series)) || keys.find((k) => !BRANDS[k].onlySeries) || "";
+}
+// Items shown on their own, never under a model (user 2026-12-23: the
+// special-order SKUs 90000-N … 90007-N — "Special Order Managed by Office in
+// China-1-…", "Samsung Middle Frame Special Order-…" and the like, "all items
+// in such format is for 阿姨" — got Sub Classification "阿姨" in Zoho, and sit
+// behind an "阿姨" button on All brands). An item is in a group by its Sub
+// Classification, or by its SKU (one made in Zoho without the sub yet).
+const SIDE_GROUPS = [{ key: "ayi", name: "阿姨", subClassification: "阿姨", sku: "^9000[0-9](?![0-9])" }];
+const groupMatch = (g) => [{ subClassification: g.subClassification }, { sku: { $regex: g.sku } }];
+const NOT_IN_GROUPS = { $nor: SIDE_GROUPS.flatMap(groupMatch) };
+const sideGroupOf = (it) => SIDE_GROUPS.find((g) => str(it.subClassification) === g.subClassification || new RegExp(g.sku).test(str(it.sku))) || null;
+const bump = (map, k, by = 1) => map.set(k, (map.get(k) || 0) + by);
+const mostOf = (counts) => { let best = "", n = -1; for (const [k, v] of counts) if (v > n) { best = k; n = v; } return best; };
+
+async function buildCatalog(db) {
+  const rows = await db.collection(ITEMS).find(
+    { active: { $ne: false }, scope: { $ne: TE_SCOPE }, deviceBrand: { $nin: [null, ""] }, "compatibleModels.0": { $exists: true }, ...NOT_IN_GROUPS },
+    { projection: { _id: 0, itemId: 1, deviceBrand: 1, deviceSeries: 1, compatibleModels: 1, zohoCategoryId: 1 } },
+  ).toArray();
+  const groups = [];
+  for (const g of SIDE_GROUPS) {
+    const parts = await db.collection(ITEMS).countDocuments({ active: { $ne: false }, scope: { $ne: TE_SCOPE }, $or: groupMatch(g) });
+    groups.push({ key: g.key, name: g.name, parts });
+  }
+  // by brand and model, case set aside (the spelling most parts use is shown)
+  const brands = new Map();
+  for (const r of rows) {
+    const bl = str(r.deviceBrand).toLowerCase();
+    if (!brands.has(bl)) brands.set(bl, { spell: new Map(), items: new Set(), models: new Map() });
+    const b = brands.get(bl);
+    bump(b.spell, str(r.deviceBrand));
+    b.items.add(String(r.itemId));
+    const series = String(r.deviceSeries || "").split(";").map((x) => x.trim()).filter(Boolean);
+    for (const raw of new Set((r.compatibleModels || []).map(str).filter(Boolean))) {
+      const ml = raw.toLowerCase();
+      if (!b.models.has(ml)) b.models.set(ml, { spell: new Map(), items: new Set(), votes: new Map(), cats: new Map() });
+      const m = b.models.get(ml);
+      bump(m.spell, raw);
+      m.items.add(String(r.itemId));
+      if (series.length === 1) bump(m.votes, series[0]);
+      if (r.zohoCategoryId) bump(m.cats, String(r.zohoCategoryId));
+    }
+  }
+  const out = [...brands].map(([lower, b]) => ({
+    name: mostOf(b.spell), lower, items: b.items,
+    models: [...b.models].map(([ml, m]) => ({ name: mostOf(m.spell), lower: ml, series: m.votes.size ? mostOf(m.votes) : "", items: m.items, cat: m.cats.size ? mostOf(m.cats) : "", listingId: null })),
+  }));
+  // the Listing's own models: attached to the register's by name (as the
+  // page's coverage matched them), the ones no part names yet added
+  const docs = await db.collection(MODELS).find({ active: { $ne: false } }, { projection: { brand: 1, series: 1, model: 1, compatibleModel: 1, aliases: 1, codes: 1 } }).toArray();
+  const hitSeries = new Map();
+  const unplaced = [];
+  for (const d of docs) {
+    const cfg = BRANDS[d.brand];
+    if (!cfg) continue;
+    const be = out.find((x) => x.lower === cfg.deviceBrand.toLowerCase());
+    const keys = modelKeysOf(d);
+    const own = d.compatibleModel || d.model;
+    const hits = be ? be.models.filter((m) => (!cfg.onlySeries || cfg.onlySeries.includes(m.series)) && keys.includes(modelKey(m.name)) && !otherNetwork(m.name, own)) : [];
+    for (const m of hits) if (!m.listingId) m.listingId = String(d._id);
+    hitSeries.set(String(d._id), hits.map((m) => m.series).filter(Boolean));
+    if (!hits.length) unplaced.push(d);
+  }
+  for (const d of unplaced) {
+    const cfg = BRANDS[d.brand];
+    let be = out.find((x) => x.lower === cfg.deviceBrand.toLowerCase());
+    if (!be) { be = { name: cfg.deviceBrand, lower: cfg.deviceBrand.toLowerCase(), items: new Set(), models: [] }; out.push(be); }
+    // the series its listed siblings (the same page series) sit in, else one named like the page's, else the page's own
+    const votes = new Map();
+    for (const o of docs) if (o !== d && o.brand === d.brand && str(o.series) === str(d.series)) for (const x of hitSeries.get(String(o._id)) || []) bump(votes, x);
+    const named = be.models.map((m) => m.series).find((x) => x && x.toLowerCase() === str(d.series).toLowerCase());
+    const series = cfg.onlySeries ? cfg.onlySeries[0] : votes.size ? mostOf(votes) : named || str(d.series);
+    const name = str(d.compatibleModel) || cfg.compatibleModel(d);
+    be.models.push({ name, lower: name.toLowerCase(), series, items: new Set(), cat: "", listingId: String(d._id) });
+  }
+  const seriesIndex = new Map(); // "brand|model" (lower) → series
+  const brandsOut = out.map((be) => {
+    const bySeries = new Map();
+    for (const m of be.models) {
+      const x = m.series || OTHER_MODELS;
+      seriesIndex.set(`${be.lower}|${m.lower}`, m.series);
+      if (!bySeries.has(x)) bySeries.set(x, []);
+      bySeries.get(x).push(m);
+    }
+    const series = [...bySeries].map(([name, models]) => {
+      const items = new Set();
+      models.forEach((m) => m.items.forEach((i) => items.add(i)));
+      return {
+        name, key: brandKeyOf(be.name, name), parts: items.size,
+        models: models.map((m) => ({ name: m.name, parts: m.items.size, ...(m.cat ? { cat: m.cat } : {}), ...(m.listingId ? { listingId: m.listingId } : {}) })),
+      };
+    }).sort((a, b) => (a.name === OTHER_MODELS) - (b.name === OTHER_MODELS) || b.parts - a.parts || b.models.length - a.models.length || a.name.localeCompare(b.name));
+    return { name: be.name, key: brandKeyOf(be.name, ""), parts: be.items.size, models: be.models.length, series };
+  }).sort((a, b) => (a.name.toLowerCase() === "other") - (b.name.toLowerCase() === "other") || b.parts - a.parts);
+  return {
+    at: Date.now(), brands: brandsOut, groups, seriesIndex, brandSet: new Map(out.map((b) => [b.lower, b.name])),
+    counts: { brands: brandsOut.length, models: brandsOut.reduce((t, b) => t + b.models, 0), parts: new Set(rows.map((r) => String(r.itemId))).size },
+  };
+}
+async function getCatalog(db) {
+  if (catalogCache && Date.now() - catalogCache.at < CATALOG_TTL) return catalogCache;
+  if (!catalogBuilding) {
+    catalogBuilding = buildCatalog(db).then((c) => { catalogCache = c; return c; }).finally(() => { catalogBuilding = null; });
+  }
+  return catalogBuilding;
+}
+
+// ── GET /new-products/catalog ────────────────────────────────────────
+router.get("/catalog", VIEW, async (req, res, next) => {
+  try {
+    // ?fresh=1 (the page's Refresh): read the register again
+    if (req.query.fresh && catalogCache && Date.now() - catalogCache.at > 5000) dropCatalog();
+    const cat = await getCatalog(await connectToDatabase());
+    return res.json({ success: true, brands: cat.brands, groups: cat.groups, counts: cat.counts, at: new Date(cat.at) });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// ── GET /new-products/catalog/items?brand=&model=&listingId= | ?group= ─
+// One of the catalogue's models: the register's parts naming it as a
+// Compatible Model (case set aside), any classification — and, for a model
+// on the Listing's list, what was created for it that the register hasn't
+// picked up yet. A product with variants made here is one card. The items of
+// a side group (阿姨) are never a model's — ?group=<key> lists them instead.
+const CARD_FIELDS = { _id: 0, itemId: 1, sku: 1, name: 1, classification: 1, subClassification: 1, quality: 1, compatibleModels: 1, archived: 1, imageId: 1, scope: 1, "metrics.available": 1 };
+const cardOf = (it) => ({
+  itemId: it.itemId, sku: it.sku || "", name: it.name || "",
+  classification: it.classification || "", subClassification: it.subClassification || "", quality: it.quality || "",
+  archived: !!it.archived, scope: it.scope || "", available: it.metrics ? it.metrics.available : null,
+  imageUrl: imageUrlFromId(it.imageId), compatibleModels: it.compatibleModels || [], part: null,
+});
+router.get("/catalog/items", VIEW, async (req, res, next) => {
+  try {
+    if (req.query.group !== undefined) {
+      const g = SIDE_GROUPS.find((x) => x.key === str(req.query.group));
+      if (!g) return bad(res, "No such group");
+      const db = await connectToDatabase();
+      const rows = await db.collection(ITEMS).find({ active: { $ne: false }, scope: { $ne: TE_SCOPE }, $or: groupMatch(g) }, { projection: CARD_FIELDS }).toArray();
+      return res.json({ success: true, items: rows.map(cardOf) });
+    }
+    const brand = str(req.query.brand);
+    const model = str(req.query.model);
+    if (!brand || !model) return bad(res, "Pick a brand and a model");
+    const db = await connectToDatabase();
+    const rows = await db.collection(ITEMS).find(
+      { deviceBrand: new RegExp(`^${escapeRx(brand)}$`, "i"), compatibleModels: new RegExp(`^\\s*${escapeRx(model)}\\s*$`, "i"), active: { $ne: false }, scope: { $ne: TE_SCOPE }, ...NOT_IN_GROUPS },
+      { projection: CARD_FIELDS },
+    ).toArray();
+    const seen = new Map(rows.map((it) => [String(it.itemId), cardOf(it)]));
+    // what this page made, for the brand: "created here", and a listed model's not yet in the register
+    const keys = Object.keys(BRANDS).filter((k) => BRANDS[k].deviceBrand.toLowerCase() === brand.toLowerCase());
+    const docs = keys.length ? await db.collection(MODELS).find({ brand: { $in: keys }, "created.0": { $exists: true } }, { projection: { created: 1 } }).toArray() : [];
+    const lid = str(req.query.listingId);
+    for (const d of docs) {
+      for (const c of d.created || []) {
+        const row = seen.get(String(c.itemId));
+        if (row) { row.createdHere = true; continue; }
+        if (String(d._id) !== lid || sideGroupOf(c)) continue;
+        seen.set(String(c.itemId), {
+          itemId: c.itemId, sku: c.sku, name: c.name, quality: c.quality || "",
+          classification: c.classification || "", subClassification: c.subClassification || "",
+          archived: false, scope: "parts", available: null, imageUrl: imageUrlFromId(c.imageId),
+          compatibleModels: c.compatibleModels || [c.compatibleModel].filter(Boolean), part: null, createdHere: true,
+        });
+      }
+    }
+    oneRowPerProduct(docs.flatMap((d) => d.created || []), seen);
+    return res.json({ success: true, items: [...seen.values()] });
+  } catch (error) {
+    next(error);
+  }
+});
+
 // ── GET /new-products ────────────────────────────────────────────────
 // Every configured brand's models (the page's Brand › Series › Model tree),
 // or one brand with ?brand=. Each row: the items found per needed part
@@ -447,7 +650,7 @@ router.get("/", VIEW, async (req, res, next) => {
       priceFormulas: PRICE_FORMULAS,
       rows,
       // the open drafts, newest first (each opens in the create dialog)
-      drafts: (await db.collection(DRAFTS).find({ status: "draft", brand: { $in: brandList } }).sort({ updatedAt: -1 }).toArray()).map(draftBrief),
+      drafts: (await db.collection(DRAFTS).find({ status: "draft", $or: [{ brand: { $in: brandList } }, { modelId: null }] }).sort({ updatedAt: -1 }).toArray()).map(draftBrief),
       summary: { models: rows.length, complete: rows.filter((r) => !r.missing.length).length, missingCells: rows.reduce((t, r) => t + r.missing.length, 0) },
     });
   } catch (error) {
@@ -555,6 +758,47 @@ router.get("/models/:id/items", VIEW, async (req, res, next) => {
     const items = [...seen.values()];
     const missing = cfg.parts.filter((p) => !items.some((i) => i.part === p.key)).map((p) => p.key);
     return res.json({ success: true, model: { ...model, _id: String(model._id) }, items, missing });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// ── GET /new-products/search?q= ──────────────────────────────────────
+// The Listing page's search box (user 2026-12-23: the page laid out like the
+// Listing Widget, "Search part, SKU or model"): the register items the page
+// shows (every Device Brand since 2026-12-23, active, not TE) whose name or Compatible Models hold
+// every word at a word's start — one with a number not running on into more
+// digits, so "13" is not "130" and "a18" not "A1893" — or, for a single word,
+// whose SKU starts with it. Exact SKU first, then SKU starts, then by name;
+// up to 60. The models are found on the page itself.
+const escapeRx = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const wordRx = (w) => new RegExp(`(^|[^a-z0-9])${escapeRx(w)}${/\d/.test(w) ? "(?![0-9])" : ""}`, "i");
+const SEARCH_MAX = 60;
+router.get("/search", VIEW, async (req, res, next) => {
+  try {
+    const q = str(req.query.q).replace(/\s+/g, " ").slice(0, 100);
+    if (q.length < 2) return res.json({ success: true, q, items: [], more: false });
+    const words = q.split(" ").filter(Boolean).slice(0, 8);
+    const base = { deviceBrand: { $nin: [null, ""] }, active: { $ne: false }, scope: { $ne: TE_SCOPE } };
+    const or = [{ $and: words.map((w) => ({ $or: [{ name: wordRx(w) }, { compatibleModels: wordRx(w) }] })) }];
+    if (words.length === 1) or.push({ sku: new RegExp(`^${escapeRx(q)}`, "i") });
+    const db = await connectToDatabase();
+    const rows = await db.collection(ITEMS).find({ ...base, $or: or }, {
+      projection: { _id: 0, itemId: 1, sku: 1, name: 1, classification: 1, subClassification: 1, quality: 1, compatibleModels: 1, archived: 1, imageId: 1, deviceBrand: 1, "metrics.available": 1 },
+    }).limit(400).toArray();
+    const lq = q.toLowerCase();
+    const rank = (r) => (String(r.sku).toLowerCase() === lq ? 0 : String(r.sku).toLowerCase().startsWith(lq) ? 1 : 2);
+    rows.sort((a, b) => rank(a) - rank(b) || String(a.name).localeCompare(String(b.name), "en", { numeric: true }));
+    const items = rows.slice(0, SEARCH_MAX).map((it) => {
+      // the Device Brand as the catalogue has it (the page links the part to its models)
+      return {
+        itemId: it.itemId, sku: it.sku || "", name: it.name || "", brand: str(it.deviceBrand),
+        classification: it.classification || "", subClassification: it.subClassification || "", quality: it.quality || "",
+        archived: !!it.archived, available: it.metrics ? it.metrics.available : null, imageUrl: imageUrlFromId(it.imageId),
+        compatibleModels: it.compatibleModels || [], part: null, group: (sideGroupOf(it) || {}).key || "",
+      };
+    });
+    return res.json({ success: true, q, items, more: rows.length > SEARCH_MAX });
   } catch (error) {
     next(error);
   }
@@ -942,6 +1186,72 @@ async function readGroup(groupId) {
   const r = await handleZohoInventoryRequest(`${ZOHO}/itemgroups/${encodeURIComponent(groupId)}?organization_id=${ORG}`);
   return (r && r.item_group) || null;
 }
+
+// ── a product with variants renamed (user 2026-12-22, SKU 22683) ─────
+// "when updating the item name, need to apply to all variants under this
+// product". The name typed is the PRODUCT's: every variant takes it with its
+// own ending — " [Black]" (made here) or "-Black" (Zoho's own, e.g. after the
+// product was renamed in Zoho). A variant with neither takes the ending most
+// of its siblings have, else " [<variant>]".
+const variantSuffixOf = (name, variant) => {
+  const n = str(name);
+  const v = str(variant);
+  if (!v) return "";
+  if (n.endsWith(` [${v}]`)) return ` [${v}]`;
+  if (n.endsWith(`-${v}`)) return `-${v}`;
+  return null;
+};
+// items: [{ itemId, sku, name, variant }] → the same with `to`, the new name
+function variantNamesFor(productName, items) {
+  const own = items.map((i) => variantSuffixOf(i.name, i.variant));
+  const dash = own.filter((s) => s && s.startsWith("-")).length;
+  const bracket = own.filter((s) => s && s.startsWith(" [")).length;
+  return items.map((i, k) => {
+    const v = str(i.variant);
+    const suffix = own[k] != null ? own[k] : dash > bracket ? `-${v}` : ` [${v}]`;
+    return { ...i, to: `${productName}${suffix}` };
+  });
+}
+// plan: { groupId, from, to, items: [{ itemId, sku, name, to }] } — the product
+// first (its store product = the item group: one partial Commerce PUT, as
+// renameStoreProduct; read back from Inventory), then each variant that
+// isn't named so yet (re-read: Zoho may rename them after the product), and
+// our copies: the register rows and the page's `created` entries.
+// → { product: { renamed } | { error } | null, items: [{ itemId, sku, from, to, renamed, error }] }
+async function renameProductVariants(db, plan) {
+  const out = { product: null, items: [] };
+  let current = new Map(plan.items.map((i) => [i.itemId, i.name]));
+  if (plan.from !== plan.to) {
+    try {
+      const r = await commerce("put", `/products/${encodeURIComponent(plan.groupId)}`, { data: { name: plan.to } });
+      if (!r || r.code !== 0) throw new Error(`Zoho Commerce: ${(r && r.message) || "the rename failed"}`);
+      const g = await readGroup(plan.groupId);
+      if (!g || str(g.group_name) !== plan.to) throw new Error("Zoho took the rename but the product kept its old name");
+      out.product = { renamed: true };
+      current = new Map((g.items || []).map((i) => [String(i.item_id), i.name || ""]));
+      await db.collection(MODELS).updateMany(
+        { "created.groupId": plan.groupId },
+        { $set: { "created.$[c].groupName": plan.to } },
+        { arrayFilters: [{ "c.groupId": plan.groupId }] },
+      );
+    } catch (e) {
+      out.product = { error: e.message || "Zoho did not rename the product" };
+    }
+  }
+  for (const p of plan.items) {
+    const from = current.has(p.itemId) ? current.get(p.itemId) : p.name;
+    if (from === p.to) { out.items.push({ itemId: p.itemId, sku: p.sku, from, to: p.to, renamed: false }); continue; }
+    const r = await handleZohoInventoryPutRequest(`${ZOHO}/items/${encodeURIComponent(p.itemId)}?organization_id=${ORG}`, { name: p.to });
+    if (!r || r.code !== 0) {
+      out.items.push({ itemId: p.itemId, sku: p.sku, from, to: p.to, renamed: false, error: (r && (r.message || (r.error && r.error.message))) || "Zoho did not rename it" });
+      continue;
+    }
+    await db.collection(ITEMS).updateOne({ itemId: p.itemId }, { $set: { name: p.to } });
+    await db.collection(MODELS).updateMany({ "created.itemId": p.itemId }, { $set: { "created.$[c].name": p.to } }, { arrayFilters: [{ "c.itemId": p.itemId }] });
+    out.items.push({ itemId: p.itemId, sku: p.sku, from, to: p.to, renamed: true });
+  }
+  return out;
+}
 // → { groupId, productName, attribute ("" = a single product), baseSku, items: [{ itemId, sku, name, variant, status, imageUrl }] } or null
 async function variantsOf(item) {
   if (!item || !item.group_id) return null;
@@ -954,12 +1264,18 @@ async function variantsOf(item) {
     const id = str(i.image_document_id);
     return id && !productDocs.has(id) ? imageUrlFromId(id) : "";
   };
+  const items = (g.items || []).map((i) => ({ itemId: String(i.item_id), sku: i.sku || "", name: i.name || "", variant: str(i.attribute_option_name1), status: i.status || "", imageUrl: ownImage(i) }));
+  const productName = g.group_name || item.name || "";
+  const attribute = str(g.attribute_name1);
   return {
     groupId: String(item.group_id),
-    productName: g.group_name || item.name || "",
-    attribute: str(g.attribute_name1),
+    productName,
+    attribute,
     baseSku: variantBaseSku(item.sku, str(item.attribute_option_name1)),
-    items: (g.items || []).map((i) => ({ itemId: String(i.item_id), sku: i.sku || "", name: i.name || "", variant: str(i.attribute_option_name1), status: i.status || "", imageUrl: ownImage(i) })),
+    items,
+    // variants not named "<product name><their ending>" (2026-12-22) — the
+    // Edit dialog says so; saving the product name renames them
+    misnamed: attribute ? variantNamesFor(productName, items).filter((p) => p.to !== p.name).map((p) => ({ itemId: p.itemId, sku: p.sku, name: p.name, to: p.to })) : [],
   };
 }
 
@@ -1173,11 +1489,14 @@ router.post("/items/:itemId/variants", CREATE, acceptManyPhotos, async (req, res
 });
 
 // ── PUT /new-products/items/:itemId ──────────────────────────────────
-// Body: any of { name, quality, classification, subClassification,
-// categoryId, compatibleModels, rate } — only those sent are looked at, and
-// only those that differ from Zoho's go out. A new Compatible Model list also
-// sets the Device Series (seriesForList); an item made here for a model no
-// longer listed stops counting for it. Reply { item, changed: [fields] }.
+// Body: any of { name, productName, quality, classification,
+// subClassification, categoryId, compatibleModels, rate } — only those sent
+// are looked at, and only those that differ from Zoho's go out. A new
+// Compatible Model list also sets the Device Series (seriesForList); an item
+// made here for a model no longer listed stops counting for it. productName
+// (2026-12-22): the item is a variant — its PRODUCT and every variant are
+// renamed (renameProductVariants). Reply { item, changed: [fields] } (+
+// `product` for productName).
 router.put("/items/:itemId", CREATE, async (req, res, next) => {
   try {
     const itemId = str(req.params.itemId);
@@ -1190,6 +1509,12 @@ router.put("/items/:itemId", CREATE, async (req, res, next) => {
       ask.name = str(b.name).replace(/[\r\n]+/g, " ").replace(/\s+/g, " ");
       if (ask.name.length < 5) return bad(res, "Item name is too short");
       if (ask.name.length > 200) return bad(res, "Item name is too long (200 characters at most)");
+    }
+    if (has("productName")) {
+      if (has("name")) return bad(res, "Send the item name or the product name, not both");
+      ask.productName = str(b.productName).replace(/[\r\n]+/g, " ").replace(/\s+/g, " ");
+      if (ask.productName.length < 5) return bad(res, "Product name is too short");
+      if (ask.productName.length > 200) return bad(res, "Product name is too long (200 characters at most)");
     }
     if (has("quality")) {
       const { quality, error } = cleanQuality(b.quality);
@@ -1264,13 +1589,36 @@ router.put("/items/:itemId", CREATE, async (req, res, next) => {
       body.category_id = category.id;
       note("category", now.categoryName || now.categoryId, category.name);
     }
+    // the product's name, for all its variants (2026-12-22)
+    let renamePlan = null;
+    if (ask.productName !== undefined) {
+      const group = item.group_id ? await readGroup(String(item.group_id)) : null;
+      if (!group || !str(group.attribute_name1)) {
+        return res.status(409).json({ success: false, message: "This item is not a variant of a product — change its own name" });
+      }
+      const variants = (group.items || []).map((i) => ({ itemId: String(i.item_id), sku: i.sku || "", name: i.name || "", variant: str(i.attribute_option_name1) }));
+      const planned = variantNamesFor(ask.productName, variants);
+      const long = planned.find((p) => p.to.length > 200);
+      if (long) return bad(res, `${long.sku} would be "${long.to}" — too long for Zoho (200 characters at most)`);
+      const from = str(group.group_name);
+      if (from !== ask.productName || planned.some((p) => p.to !== p.name)) {
+        renamePlan = { groupId: String(item.group_id), from, to: ask.productName, items: planned };
+        note("productName", from, ask.productName);
+      }
+    }
     if (!Object.keys(changes).length) return res.json({ success: true, changed: [], item: { itemId } });
     if (Object.keys(custom).length) body.custom_fields = Object.entries(custom).map(([api_name, value]) => ({ api_name, value }));
 
-    const r = await handleZohoInventoryPutRequest(`${ZOHO}/items/${encodeURIComponent(itemId)}?organization_id=${ORG}`, body);
-    if (!r || r.code !== 0 || !r.item) {
-      return res.status(502).json({ success: false, message: `Zoho: ${(r && (r.message || (r.error && r.error.message))) || "did not update the item"}` });
+    // the item's own fields (none when only the product name changed)
+    let zItem = item;
+    if (Object.keys(body).length) {
+      const r = await handleZohoInventoryPutRequest(`${ZOHO}/items/${encodeURIComponent(itemId)}?organization_id=${ORG}`, body);
+      if (!r || r.code !== 0 || !r.item) {
+        return res.status(502).json({ success: false, message: `Zoho: ${(r && (r.message || (r.error && r.error.message))) || "did not update the item"}` });
+      }
+      zItem = r.item;
     }
+    const r = { item: zItem };
     // what Zoho kept (a value it dropped is said so, not mirrored)
     const after = cfOf(r.item);
     const lost = Object.entries(custom).filter(([k, v]) => v && after.get(k) !== v).map(([k]) => k);
@@ -1317,14 +1665,17 @@ router.put("/items/:itemId", CREATE, async (req, res, next) => {
     if (set.name) {
       try { store = await renameStoreProduct(itemId, r.item.sku || item.sku, set.name); } catch (e) { store = { error: e.message || "Zoho Commerce did not rename the product" }; }
     }
+    // a product with variants: the product, then every variant
+    const product = renamePlan ? await renameProductVariants(db, renamePlan) : null;
     await db.collection(ITEM_EDITS).insertOne({
       itemId, sku: r.item.sku || item.sku || "", name: r.item.name || now.name,
       changes, at: new Date(), by: actor(req),
       // the page models it no longer counts for, with what they had kept
       droppedFrom: dropped.map((m) => ({ modelId: m._id, model: m.model, created: (m.created || []).filter((c) => String(c.itemId) === itemId) })),
       ...(store ? { store } : {}),
+      ...(product ? { product: { groupId: renamePlan.groupId, from: renamePlan.from, to: renamePlan.to, ...product } } : {}),
     });
-    return res.json({ success: true, changed: Object.keys(changes), item: { itemId, ...set }, ...(store ? { store } : {}) });
+    return res.json({ success: true, changed: Object.keys(changes), item: { itemId, ...set }, ...(store ? { store } : {}), ...(product ? { product } : {}) });
   } catch (error) {
     next(error);
   }
@@ -1490,8 +1841,44 @@ function photosByVariant(entries, variants) {
 // search show — the first variant's first photo when none were given), each
 // variant's on its own item. The store product starts hidden, like every new
 // item (New Items → Approve shows it, every variant with it).
+// ── A product made outside a model (user 2026-12-23: "add a add product
+// button as well when is not under a specific model") ──
+// The brand: a BRANDS key, or a Device Brand the register has (LG, HTC,
+// Microsoft, Other …) — those take no naming rule, the name is typed.
+function looseBrand(b) {
+  const key = str(b.brand);
+  if (BRANDS[key]) return { key, cfg: BRANDS[key], deviceBrand: BRANDS[key].deviceBrand };
+  const deviceBrand = str(b.deviceBrand);
+  if (!deviceBrand) return { error: "Pick the brand" };
+  const known = brandKeyOf(deviceBrand, "");
+  if (known) return { key: known, cfg: BRANDS[known], deviceBrand: BRANDS[known].deviceBrand };
+  return { key: "", deviceBrand, cfg: { label: deviceBrand, deviceBrand, parts: [], series: null } };
+}
+// the models on the Listing's list an item counts for (their `created`): the
+// brand's whose name, Compatible Model or other name is one given
+async function listingIdsFor(db, brandKeys, compatibleModels, exceptId) {
+  const keys = compatibleModels.map(modelKey).filter(Boolean);
+  if (!brandKeys.length || !keys.length) return [];
+  const docs = await db.collection(MODELS).find(
+    { brand: { $in: brandKeys }, ...(exceptId ? { _id: { $ne: exceptId } } : {}) },
+    { projection: { compatibleModel: 1, model: 1, aliases: 1 } },
+  ).toArray();
+  return docs.filter((o) => [o.compatibleModel, o.model, ...(o.aliases || [])].map(modelKey).some((k) => k && keys.includes(k))).map((o) => o._id);
+}
+// its Device Series: the brand's rule (Motorola), else the catalogue's series
+// of each model given — for a brand that is a series of another (ASUS = Other ›
+// Asus) that series when none is known
+async function looseSeries(db, cfg, deviceBrand, compatibleModels) {
+  if (cfg.series) return seriesFor(cfg, compatibleModels);
+  const cat = await getCatalog(db);
+  const bl = str(deviceBrand).toLowerCase();
+  const found = [...new Set(compatibleModels.map((m) => cat.seriesIndex.get(`${bl}|${str(m).toLowerCase()}`)).filter(Boolean))];
+  if (cfg.onlySeries) return (found.filter((x) => cfg.onlySeries.includes(x)).length ? found.filter((x) => cfg.onlySeries.includes(x)) : [cfg.onlySeries[0]]).join("; ");
+  return found.join("; ");
+}
+
 async function createInVariants(req, res, ctx) {
-  const { db, model, _id, cfg, part, name, quality, rate, listRates, cost, category, compatibleModels, compatibleModel, draft, files, tags, variants } = ctx;
+  const { db, cfg, part, name, quality, rate, listRates, cost, category, compatibleModels, compatibleModel, deviceSeries, targetIds, draft, files, tags, variants } = ctx;
   const b = req.body || {};
   // a draft's saved photos (each knows its variant), then the ones sent now
   const entries = [];
@@ -1515,7 +1902,6 @@ async function createInVariants(req, res, ctx) {
   } else {
     base = await nextFreeSku(db);
   }
-  const deviceSeries = await deviceSeriesFor(db, model, compatibleModels);
   const z = await createZohoGroup({
     name, quality,
     purchaseRate: cost,
@@ -1593,12 +1979,9 @@ async function createInVariants(req, res, ctx) {
     at: now,
     by: actor(req),
   }));
-  // every variant counts for this model and every other model it was given
-  const keys = compatibleModels.map(modelKey);
-  const others = await db.collection(MODELS).find({ brand: model.brand, _id: { $ne: _id } }, { projection: { compatibleModel: 1, model: 1, aliases: 1 } }).toArray();
-  const alsoIds = others.filter((o) => [o.compatibleModel, o.model, ...(o.aliases || [])].map(modelKey).some((k) => k && keys.includes(k))).map((o) => o._id);
-  if (created.length) {
-    await db.collection(MODELS).updateMany({ _id: { $in: [_id, ...alsoIds] } }, { $push: { created: { $each: created } }, $set: { updatedAt: now } });
+  // every variant counts for this model and every other listed model it was given
+  if (created.length && targetIds.length) {
+    await db.collection(MODELS).updateMany({ _id: { $in: targetIds } }, { $push: { created: { $each: created } }, $set: { updatedAt: now } });
   }
   for (const c of created) {
     await addCreatedItem(db, {
@@ -1618,7 +2001,7 @@ async function createInVariants(req, res, ctx) {
     success: true,
     item: { sku: base, name: z.groupName, itemId: made[0] ? made[0].itemId : null, variants: made.length },
     group: { groupId: z.groupId, name: z.groupName, items: made.map((it) => ({ itemId: it.itemId, sku: it.sku, variant: it.variant, rate: it.rate })) },
-    countedFor: 1 + alsoIds.length,
+    countedFor: targetIds.length,
     photos: photoErrors.length ? { error: photoErrors.join("; ") } : { uploaded: entries.length },
     prices,
     category: filed,
@@ -1640,13 +2023,32 @@ router.post("/items", CREATE, acceptManyPhotos, async (req, res, next) => {
     const tags = photoTagsOf(b.photoVariants, files.length);
     if (!tags) return bad(res, "Bad photo list");
     if (!variants.length && files.length > MAX_IMAGES) return bad(res, `Up to ${MAX_IMAGES} photos`);
-    const _id = oid(b.modelId);
-    if (!_id) return bad(res, "invalid model id");
+    // a model on the Listing's list, or none (2026-12-23): then the brand, the store category and the models come with the request
+    const _id = str(b.modelId) ? oid(b.modelId) : null;
+    if (str(b.modelId) && !_id) return bad(res, "invalid model id");
     const db = await connectToDatabase();
-    const model = await db.collection(MODELS).findOne({ _id });
-    if (!model) return res.status(404).json({ success: false, message: "Model not found" });
-    const cfg = BRANDS[model.brand];
-    if (!cfg) return bad(res, "Unknown part type for this brand");
+    let model = null;
+    let cfg;
+    let brandKeys;
+    if (_id) {
+      model = await db.collection(MODELS).findOne({ _id });
+      if (!model) return res.status(404).json({ success: false, message: "Model not found" });
+      cfg = BRANDS[model.brand];
+      if (!cfg) return bad(res, "Unknown part type for this brand");
+      brandKeys = [model.brand];
+    } else {
+      const lb = looseBrand(b);
+      if (lb.error) return bad(res, lb.error);
+      if (!lb.key) {
+        // a Device Brand of the register's, spelt as its parts have it
+        const known = (await getCatalog(db)).brandSet.get(lb.deviceBrand.toLowerCase());
+        if (!known) return bad(res, `No parts in Zoho have the Device Brand "${lb.deviceBrand}"`);
+        lb.cfg = { ...lb.cfg, label: known, deviceBrand: known };
+      }
+      cfg = lb.cfg;
+      brandKeys = lb.key ? [lb.key] : [];
+      if (str(b.part) !== OTHER) return bad(res, "Pick the classification");
+    }
     const { part, error: partError } = partFor(cfg, b);
     if (partError) return bad(res, partError);
     // submitted from a draft: its saved photos go with the item
@@ -1655,12 +2057,12 @@ router.post("/items", CREATE, acceptManyPhotos, async (req, res, next) => {
       const did = oid(b.draftId);
       draft = did ? await db.collection(DRAFTS).findOne({ _id: did, status: "draft" }) : null;
       if (!draft) return res.status(404).json({ success: false, message: "This draft was already submitted or deleted" });
-      if (String(draft.modelId) !== String(_id)) return bad(res, "The draft belongs to another model");
+      if (String(draft.modelId || "") !== String(_id || "")) return bad(res, "The draft belongs to another model");
     }
-    const name = (str(b.name) || part.name(model)).replace(/[\r\n]+/g, " ");
+    const name = (str(b.name) || (model ? part.name(model) : "")).replace(/[\r\n]+/g, " ");
     if (name.length < 5) return bad(res, "Item name is too short");
     if (name.length > 200) return bad(res, "Item name is too long (200 characters at most)");
-    if (part.key === OTHER && name.toLowerCase() === cfg.namePrefix(model).toLowerCase()) return bad(res, "Type what the product is after the model");
+    if (model && part.key === OTHER && name.toLowerCase() === cfg.namePrefix(model).toLowerCase()) return bad(res, "Type what the product is after the model");
     const { quality, error: qualityError } = cleanQuality(b.quality);
     if (qualityError) return bad(res, qualityError);
     const rate = b.rate === undefined || b.rate === null || b.rate === "" ? PLACEHOLDER_RATE : Number(b.rate);
@@ -1673,23 +2075,28 @@ router.post("/items", CREATE, acceptManyPhotos, async (req, res, next) => {
     // on the Edit dialog or Price Monitoring
     const { cost, error: costError } = readCost(b.cost);
     if (costError) return bad(res, costError);
-    // the store category is the model's own link (2026-10-16), never picked per item
-    const categoryId = str(model.categoryId);
-    if (!categoryId) return bad(res, `Link ${model.model} to a store category first`);
+    // the store category: a listed model's own link (2026-10-16); without a model, the one picked in the dialog
+    const categoryId = model ? str(model.categoryId) : str(b.categoryId);
+    if (!categoryId) return bad(res, model ? `Link ${model.model} to a store category first` : "Pick the store category");
     const { category, error: categoryError, status: categoryStatus } = await findCategory(categoryId);
     if (categoryError) {
-      return res.status(categoryStatus).json({ success: false, message: categoryStatus === 400 ? `The store category linked to ${model.model} no longer exists — link it again` : categoryError });
+      const gone = model ? `The store category linked to ${model.model} no longer exists — link it again` : "That store category no longer exists — pick another";
+      return res.status(categoryStatus).json({ success: false, message: categoryStatus === 400 ? gone : categoryError });
     }
     // every model the part fits — the brand's models from the page, this
     // one by default; written to Zoho as one "; "-separated value, the way
     // the register reads it back
     const compatibleModels = [...new Set(list(b.compatibleModels !== undefined ? b.compatibleModels : b.compatibleModel))];
-    if (!compatibleModels.length) compatibleModels.push(model.compatibleModel || cfg.compatibleModel(model));
+    if (!compatibleModels.length && model) compatibleModels.push(model.compatibleModel || cfg.compatibleModel(model));
+    if (!compatibleModels.length) return bad(res, "Pick every model this part fits");
     const compatibleModel = compatibleModels.join("; ");
+    // its Device Series, and the listed models it counts for (this one first)
+    const deviceSeries = model ? await deviceSeriesFor(db, model, compatibleModels) : await looseSeries(db, cfg, cfg.deviceBrand, compatibleModels);
+    const targetIds = model ? [_id, ...(await listingIdsFor(db, brandKeys, compatibleModels, _id))] : await listingIdsFor(db, brandKeys, compatibleModels);
     if (variants.length) {
       const long = variants.find((c) => `${name} [${c.name}]`.length > 200);
       if (long) return bad(res, `"${name} [${long.name}]" is too long (200 characters at most)`);
-      return await createInVariants(req, res, { db, model, _id, cfg, part, name, quality, rate, listRates, cost, category, compatibleModels, compatibleModel, draft, files, tags, variants });
+      return await createInVariants(req, res, { db, cfg, part, name, quality, rate, listRates, cost, category, compatibleModels, compatibleModel, deviceSeries, targetIds, draft, files, tags, variants });
     }
 
     await refreshToken();
@@ -1701,7 +2108,6 @@ router.post("/items", CREATE, acceptManyPhotos, async (req, res, next) => {
       sku = await nextFreeSku(db);
     }
 
-    const deviceSeries = await deviceSeriesFor(db, model, compatibleModels);
     const z = await createZohoItem({
       name, sku, rate, quality,
       purchaseRate: cost,
@@ -1748,12 +2154,9 @@ router.post("/items", CREATE, acceptManyPhotos, async (req, res, next) => {
       at: new Date(),
       by: actor(req),
     };
-    // the item counts for this model and for every other model it was
+    // the item counts for this model and for every other listed model it was
     // given — the register will file it under each when it refreshes
-    const keys = compatibleModels.map(modelKey);
-    const others = await db.collection(MODELS).find({ brand: model.brand, _id: { $ne: _id } }, { projection: { compatibleModel: 1, model: 1, aliases: 1 } }).toArray();
-    const alsoIds = others.filter((o) => [o.compatibleModel, o.model, ...(o.aliases || [])].map(modelKey).some((k) => k && keys.includes(k))).map((o) => o._id);
-    await db.collection(MODELS).updateMany({ _id: { $in: [_id, ...alsoIds] } }, { $push: { created }, $set: { updatedAt: new Date() } });
+    if (targetIds.length) await db.collection(MODELS).updateMany({ _id: { $in: targetIds } }, { $push: { created }, $set: { updatedAt: new Date() } });
     // into the register at once — Add Item's search and the pages read it (2026-10-20)
     await addCreatedItem(db, {
       itemId: created.itemId, sku: created.sku, name: created.name, quality, purchasePrice: cost,
@@ -1767,7 +2170,7 @@ router.post("/items", CREATE, acceptManyPhotos, async (req, res, next) => {
         { $set: { status: "submitted", submittedAt: new Date(), submittedBy: actor(req), itemId: created.itemId, submittedSku: created.sku } },
       );
     }
-    return res.json({ success: true, item: created, countedFor: 1 + alsoIds.length, photos, prices, category: filed, draftId: draft ? String(draft._id) : null });
+    return res.json({ success: true, item: created, countedFor: targetIds.length, photos, prices, category: filed, draftId: draft ? String(draft._id) : null });
   } catch (error) {
     next(error);
   }
@@ -1819,7 +2222,9 @@ function draftFields(b, cfg) {
 
 function draftBrief(d) {
   return {
-    _id: String(d._id), modelId: String(d.modelId), brand: d.brand, part: d.part, name: d.name || "", sku: d.sku || "",
+    _id: String(d._id), modelId: d.modelId ? String(d.modelId) : null, brand: d.brand || "", part: d.part, name: d.name || "", sku: d.sku || "",
+    // one made outside a model: its Device Brand, models and store category
+    deviceBrand: d.deviceBrand || (BRANDS[d.brand] ? BRANDS[d.brand].deviceBrand : ""), compatibleModels: d.compatibleModels || [], categoryId: d.categoryId || null,
     classification: d.classification || "", subClassification: d.subClassification || "",
     imageCount: (d.images || []).length, thumb: ((d.images || [])[0] || {}).url || null,
     updatedAt: d.updatedAt, updatedBy: d.updatedBy || d.createdBy || null,
@@ -1885,15 +2290,27 @@ router.post("/drafts", CREATE, acceptManyPhotos, async (req, res, next) => {
   try {
     const b = req.body || {};
     const db = await connectToDatabase();
-    const model = await draftModel(db, b.modelId);
-    if (!model) return res.status(404).json({ success: false, message: "Model not found" });
-    const { fields, error } = draftFields(b, BRANDS[model.brand]);
+    // for a listed model, or none (2026-12-23): then the brand and store category it was picked with
+    let cfg;
+    let owner;
+    if (str(b.modelId)) {
+      const model = await draftModel(db, b.modelId);
+      if (!model) return res.status(404).json({ success: false, message: "Model not found" });
+      cfg = BRANDS[model.brand];
+      owner = { modelId: model._id, brand: model.brand };
+    } else {
+      const lb = looseBrand(b);
+      if (lb.error) return bad(res, lb.error);
+      cfg = lb.cfg;
+      owner = { modelId: null, brand: lb.key || null, deviceBrand: lb.deviceBrand, categoryId: str(b.categoryId) || null };
+    }
+    const { fields, error } = draftFields(b, cfg);
     if (error) return bad(res, error);
     const _id = new ObjectId();
     const { images, error: photoError } = await draftImagesFrom(b, [], req.files || [], _id);
     if (photoError) return bad(res, photoError);
     const now = new Date();
-    const doc = { _id, modelId: model._id, brand: model.brand, ...fields, images, status: "draft", createdAt: now, createdBy: actor(req), updatedAt: now, updatedBy: actor(req) };
+    const doc = { _id, ...owner, ...fields, images, status: "draft", createdAt: now, createdBy: actor(req), updatedAt: now, updatedBy: actor(req) };
     await db.collection(DRAFTS).insertOne(doc);
     return res.json({ success: true, draft: draftFull(doc) });
   } catch (error) {
@@ -1925,9 +2342,20 @@ router.put("/drafts/:id", CREATE, acceptManyPhotos, async (req, res, next) => {
     const d = _id ? await db.collection(DRAFTS).findOne({ _id, status: "draft" }) : null;
     if (!d) return res.status(404).json({ success: false, message: "This draft was already submitted or deleted" });
     const b = req.body || {};
-    const model = await draftModel(db, d.modelId);
-    if (!model) return res.status(404).json({ success: false, message: "Model not found" });
-    const { fields, error } = draftFields(b, BRANDS[model.brand]);
+    let cfg;
+    let owner = {};
+    if (d.modelId) {
+      const model = await draftModel(db, d.modelId);
+      if (!model) return res.status(404).json({ success: false, message: "Model not found" });
+      cfg = BRANDS[model.brand];
+    } else {
+      // made outside a model: the brand and category may change with it
+      const lb = looseBrand(str(b.deviceBrand) || str(b.brand) ? b : { brand: d.brand, deviceBrand: d.deviceBrand });
+      if (lb.error) return bad(res, lb.error);
+      cfg = lb.cfg;
+      owner = { brand: lb.key || null, deviceBrand: lb.deviceBrand, categoryId: b.categoryId !== undefined ? str(b.categoryId) || null : d.categoryId || null };
+    }
+    const { fields, error } = draftFields(b, cfg);
     if (error) return bad(res, error);
 
     const old = d.images || [];
@@ -1936,7 +2364,7 @@ router.put("/drafts/:id", CREATE, acceptManyPhotos, async (req, res, next) => {
     for (const im of old) if (!images.some((x) => x.id === im.id)) await removeImage(im.key);
 
     const now = new Date();
-    const set = { ...fields, images, updatedAt: now, updatedBy: actor(req) };
+    const set = { ...owner, ...fields, images, updatedAt: now, updatedBy: actor(req) };
     await db.collection(DRAFTS).updateOne({ _id }, { $set: set });
     return res.json({ success: true, draft: draftFull({ ...d, ...set }) });
   } catch (error) {
