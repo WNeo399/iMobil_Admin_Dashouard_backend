@@ -554,6 +554,228 @@ router.get("/catalog/items", VIEW, async (req, res, next) => {
   }
 });
 
+// ── Rename a model in Zoho ───────────────────────────────────────────
+// User 2026-12-23: "build the rename model that updates the parts in Zoho".
+// A catalogue model's name is the Compatible Model its parts carry, so a
+// rename rewrites that value on every active part of the Device Brand that
+// lists it — the 阿姨 items too (the name is the phone's), SQT's TE items
+// never — each read live from Zoho first, one at a time (the org's API limit
+// is shared with the shop). The register, this page's own record of the
+// model (its Compatible Model), what was created for it and the open drafts
+// follow. Item names are left as they are.
+// A run is a job in imb_spp_model_renames, one at a time: each part's from /
+// to is kept, so it is also the log. Running the same rename again finishes
+// one that stopped (a redeploy): parts already renamed are skipped.
+const RENAMES = "imb_spp_model_renames";
+const RENAME_MAX = 600;
+const RENAME_GAP_MS = 1500;
+let renameRunning = null; // the running job's id
+// replaced in tests
+const renameZoho = {
+  read: (itemId) => readZohoItem(itemId),
+  put: (itemId, body) => handleZohoInventoryPutRequest(`${ZOHO}/items/${encodeURIComponent(itemId)}?organization_id=${ORG}`, body),
+  wait: (ms) => new Promise((r) => setTimeout(r, ms)),
+};
+const modelText = (v) => str(v).replace(/\s+/g, " ");
+const sameModel = (a, b) => modelText(a).toLowerCase() === modelText(b).toLowerCase();
+// a Compatible Model list with one model renamed (a model listed twice once renamed is kept once)
+function renameInList(models, from, to) {
+  const out = [];
+  for (const m of models) {
+    const v = sameModel(m, from) ? to : m;
+    if (!out.some((x) => sameModel(x, v))) out.push(v);
+  }
+  return out;
+}
+function renameName(v) {
+  const to = modelText(v);
+  if (!to) return { error: "Type the new name" };
+  if (to.includes(";")) return { error: "A model name cannot contain ;" };
+  if (to.length > 80) return { error: "The name is too long (80 characters at most)" };
+  return { to };
+}
+const brandKeysOf = (deviceBrand) => Object.keys(BRANDS).filter((k) => BRANDS[k].deviceBrand.toLowerCase() === str(deviceBrand).toLowerCase());
+// the parts a rename changes (and the ones it leaves: TE, inactive)
+async function renameTargets(db, brand, model) {
+  const rows = await db.collection(ITEMS).find(
+    { deviceBrand: new RegExp(`^${escapeRx(brand)}$`, "i"), compatibleModels: new RegExp(`^\\s*${escapeRx(model)}\\s*$`, "i") },
+    { projection: { _id: 0, itemId: 1, sku: 1, name: 1, active: 1, scope: 1, subClassification: 1, compatibleModels: 1 } },
+  ).toArray();
+  const items = rows.filter((r) => r.active !== false && r.scope !== TE_SCOPE)
+    .map((r) => ({ itemId: String(r.itemId), sku: r.sku || "", name: r.name || "", compatibleModels: r.compatibleModels || [], group: (sideGroupOf(r) || {}).key || "" }))
+    .sort((a, b) => String(a.sku).localeCompare(String(b.sku), "en", { numeric: true }));
+  return { items, te: rows.filter((r) => r.active !== false && r.scope === TE_SCOPE).length, inactive: rows.filter((r) => r.active === false).length };
+}
+// a job the server is no longer running (a restart) is "stopped"
+async function renameJobOf(db, id) {
+  const job = await db.collection(RENAMES).findOne({ _id: id });
+  if (job && job.status === "running" && renameRunning !== String(job._id)) {
+    await db.collection(RENAMES).updateOne({ _id: job._id, status: "running" }, { $set: { status: "stopped", finishedAt: new Date() } });
+    job.status = "stopped";
+  }
+  return job;
+}
+async function runningRename(db) {
+  const job = await db.collection(RENAMES).find({ status: "running" }).sort({ startedAt: -1 }).limit(1).next();
+  return job ? renameJobOf(db, job._id) : null;
+}
+const jobBrief = (j) => j && ({
+  id: String(j._id), brand: j.brand, from: j.from, to: j.to, status: j.status, total: j.total,
+  done: j.done || 0, failed: j.failed || 0, skipped: j.skipped || 0, startedAt: j.startedAt, finishedAt: j.finishedAt || null, by: j.by || null,
+  followed: j.followed || null,
+  items: (j.items || []).map((i) => ({ sku: i.sku, name: i.name, state: i.state, why: i.why || "" })),
+});
+
+// ── GET /new-products/catalog/rename?brand=&model=&to= ───────────────
+// What a rename would change: the parts (SKU, name, their models), the ones
+// left alone, a model the new name already is (the two become one), this
+// page's record of it, the open drafts — and a rename running now.
+router.get("/catalog/rename", CREATE, async (req, res, next) => {
+  try {
+    const brand = str(req.query.brand);
+    const model = modelText(req.query.model);
+    if (!brand || !model) return bad(res, "Pick a brand and a model");
+    const db = await connectToDatabase();
+    const { items, te, inactive } = await renameTargets(db, brand, model);
+    let merge = null;
+    const to = req.query.to !== undefined ? renameName(req.query.to) : null;
+    if (to && to.to && !sameModel(to.to, model)) {
+      const cat = await getCatalog(db);
+      const b = cat.brands.find((x) => x.name.toLowerCase() === brand.toLowerCase());
+      const hit = b && b.series.flatMap((s) => s.models).find((m) => sameModel(m.name, to.to));
+      if (hit) merge = { name: hit.name, parts: hit.parts };
+    }
+    const keys = brandKeysOf(brand);
+    const listed = keys.length ? await db.collection(MODELS).find({ brand: { $in: keys }, active: { $ne: false } }, { projection: { compatibleModel: 1, model: 1 } }).toArray() : [];
+    const listing = listed.filter((d) => sameModel(d.compatibleModel, model)).map((d) => String(d._id));
+    const drafts = await db.collection(DRAFTS).countDocuments({ status: "draft", compatibleModels: new RegExp(`^\\s*${escapeRx(model)}\\s*$`, "i") });
+    return res.json({
+      success: true, brand, model, error: to && to.error ? to.error : "", merge,
+      items: items.slice(0, RENAME_MAX), total: items.length, max: RENAME_MAX, te, inactive, listing, drafts,
+      running: jobBrief(await runningRename(db)),
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// ── POST /new-products/catalog/rename { brand, model, to } ───────────
+router.post("/catalog/rename", CREATE, async (req, res, next) => {
+  try {
+    const b = req.body || {};
+    const brand = str(b.brand);
+    const from = modelText(b.model);
+    if (!brand || !from) return bad(res, "Pick a brand and a model");
+    const { to, error } = renameName(b.to);
+    if (error) return bad(res, error);
+    if (to === from) return bad(res, "That is the name it has");
+    const db = await connectToDatabase();
+    const busy = await runningRename(db);
+    if (busy || renameRunning) return res.status(409).json({ success: false, message: `A rename is running (${busy ? `${busy.from} → ${busy.to}` : "another model"}) — wait for it to finish`, running: jobBrief(busy) });
+    const { items } = await renameTargets(db, brand, from);
+    if (items.length > RENAME_MAX) return bad(res, `${items.length} parts — more than ${RENAME_MAX} at once`);
+    const job = {
+      brand, from, to, status: "running", total: items.length, done: 0, failed: 0, skipped: 0,
+      items: items.map((i) => ({ itemId: i.itemId, sku: i.sku, name: i.name, state: "waiting" })),
+      startedAt: new Date(), by: actor(req),
+    };
+    const { insertedId } = await db.collection(RENAMES).insertOne(job);
+    job._id = insertedId;
+    renameRunning = String(insertedId);
+    runRename(db, job).catch((e) => console.error("model rename", String(insertedId), e && e.message));
+    return res.json({ success: true, job: jobBrief(job) });
+  } catch (error) {
+    renameRunning = null;
+    next(error);
+  }
+});
+
+// ── GET /new-products/catalog/rename/:id ─────────────────────────────
+router.get("/catalog/rename/:id", CREATE, async (req, res, next) => {
+  try {
+    const id = oid(req.params.id);
+    if (!id) return bad(res, "No such rename");
+    const job = await renameJobOf(await connectToDatabase(), id);
+    if (!job) return res.status(404).json({ success: false, message: "No such rename" });
+    return res.json({ success: true, job: jobBrief(job) });
+  } catch (error) {
+    next(error);
+  }
+});
+
+async function runRename(db, job) {
+  const col = db.collection(RENAMES);
+  const { brand, from, to } = job;
+  const field = "cf_compatible_model";
+  try {
+    for (let i = 0; i < job.items.length; i++) {
+      const it = job.items[i];
+      let state = "done";
+      let why = "";
+      let set = {};
+      try {
+        const z = await renameZoho.read(it.itemId);
+        if (!z) { state = "failed"; why = "Not in Zoho"; } else {
+          const now = splitList(cfOf(z).get(field));
+          if (!now.some((m) => sameModel(m, from))) {
+            state = "skipped";
+            why = now.some((m) => sameModel(m, to)) ? "Already renamed" : "Zoho no longer lists this model on it";
+          } else {
+            const next = renameInList(now, from, to);
+            const value = next.join("; ");
+            let r = await renameZoho.put(it.itemId, { custom_fields: [{ api_name: field, value }] });
+            const msgOf = (x) => (x && (x.message || (x.error && (x.error.message || x.error)))) || "";
+            // Zoho's per-minute limit: wait and try once more
+            if (!(r && r.code === 0) && /too many|rate limit|exceed/i.test(String(msgOf(r)))) { await renameZoho.wait(60000); r = await renameZoho.put(it.itemId, { custom_fields: [{ api_name: field, value }] }); }
+            if (!r || r.code !== 0 || !r.item) { state = "failed"; why = `Zoho: ${msgOf(r) || "did not update the item"}`; } else if (str(cfOf(r.item).get(field)) !== value) {
+              state = "failed"; why = "Zoho did not keep the new name";
+            } else {
+              await db.collection(ITEMS).updateOne({ itemId: it.itemId }, { $set: { compatibleModels: next } });
+              set = { from: now.join("; "), to: value };
+            }
+          }
+        }
+      } catch (e) {
+        state = "failed";
+        why = (e && e.message) || "Failed";
+      }
+      const inc = state === "done" ? { done: 1 } : state === "skipped" ? { skipped: 1 } : { failed: 1 };
+      await col.updateOne({ _id: job._id }, { $set: { [`items.${i}.state`]: state, [`items.${i}.why`]: why, ...Object.fromEntries(Object.entries(set).map(([k, v]) => [`items.${i}.${k}`, v])) }, $inc: inc });
+      if (i < job.items.length - 1) await renameZoho.wait(RENAME_GAP_MS);
+    }
+    // this page's own records follow: the model's record, what was made for it, open drafts
+    const keys = brandKeysOf(brand);
+    const followed = { listing: 0, created: 0, drafts: 0 };
+    const docs = keys.length ? await db.collection(MODELS).find({ brand: { $in: keys } }, { projection: { compatibleModel: 1, created: 1 } }).toArray() : [];
+    for (const d of docs) {
+      const set = {};
+      if (sameModel(d.compatibleModel, from)) { set.compatibleModel = to; followed.listing++; }
+      let touched = false;
+      const created = (d.created || []).map((c) => {
+        const list = c.compatibleModels || (c.compatibleModel ? [c.compatibleModel] : []);
+        if (!list.some((m) => sameModel(m, from))) return c;
+        touched = true;
+        followed.created++;
+        const next = renameInList(list, from, to);
+        return { ...c, compatibleModels: next, ...(c.compatibleModel !== undefined ? { compatibleModel: next.join("; ") } : {}) };
+      });
+      if (touched) set.created = created;
+      if (Object.keys(set).length) await db.collection(MODELS).updateOne({ _id: d._id }, { $set: { ...set, updatedAt: new Date() } });
+    }
+    const rx = new RegExp(`^\\s*${escapeRx(from)}\\s*$`, "i");
+    for (const d of await db.collection(DRAFTS).find({ status: "draft", compatibleModels: rx }, { projection: { compatibleModels: 1 } }).toArray()) {
+      await db.collection(DRAFTS).updateOne({ _id: d._id }, { $set: { compatibleModels: renameInList(d.compatibleModels || [], from, to), updatedAt: new Date() } });
+      followed.drafts++;
+    }
+    await col.updateOne({ _id: job._id }, { $set: { status: "done", finishedAt: new Date(), followed } });
+  } catch (e) {
+    await col.updateOne({ _id: job._id }, { $set: { status: "stopped", error: (e && e.message) || "Failed", finishedAt: new Date() } }).catch(() => {});
+  } finally {
+    renameRunning = null;
+    dropCatalog();
+  }
+}
+
 // ── GET /new-products ────────────────────────────────────────────────
 // Every configured brand's models (the page's Brand › Series › Model tree),
 // or one brand with ?brand=. Each row: the items found per needed part
