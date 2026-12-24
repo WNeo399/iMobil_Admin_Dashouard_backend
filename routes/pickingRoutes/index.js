@@ -53,6 +53,17 @@
 //   GET  /picking/status?source=&id= the order's pick status for the PDA: its
 //                                    open pick (lock) + last submitted pick
 //   POST /picking/records/:id/release  release a lock (pick:record:release)
+//
+// Pick again (user 2026-12-24: an order already submitted has to change —
+// items added, a quantity changed — and stays ONE pick record): /start with
+// reopen: true opens the order's latest submitted record again, status
+// "picking", with the counts it had on the order as it is now, so the picker
+// scans only what changed. reopenPrev keeps the record as it was submitted:
+// a re-pick that is dropped (discarded, released, started over) puts it back
+// (repickDrops lists those). Every submit is listed in `submits` (who, when,
+// how long, what changed); a re-submit moves the last Zoho adjustment to
+// `zohoAdjustments`. An InFlow re-submit deducts in Zoho what is more than
+// before and adds back what is less (user: "add the stock back in Zoho").
 
 var express = require("express");
 var router = express.Router();
@@ -111,6 +122,8 @@ const carryOf = (rec) => ({
   progressAt: rec.progressAt || null,
   heldAt: rec.heldAt || null,
   totals: rec.totals,
+  // a re-pick of a submitted record (2026-12-24)
+  ...(rec.reopen ? { again: { n: rec.reopen.n, prevPicker: rec.reopen.prevPicker, prevSubmittedAt: rec.reopen.prevSubmittedAt } } : {}),
   lines: (rec.lines || []).map((l) => ({
     key: l.key, picked: l.picked, reason: l.reason || "", scans: l.scans || [], tapped: l.tapped || 0,
     // a line not on the order travels whole: the order can't rebuild it
@@ -129,6 +142,117 @@ const lockInfo = (r) => ({
 });
 const validClientId = (v) => (/^[A-Za-z0-9_-]{8,64}$/.test(String(v || "")) ? String(v) : null);
 const userError = (message, status = 400) => Object.assign(new Error(message), { status, user: true });
+
+// ── Pick again on the same record (2026-12-24) ──────────────────────────
+// the fields a re-pick changes; reopenPrev keeps them as they were submitted
+const SNAPSHOT_FIELDS = ["status", "clientId", "picker", "lines", "totals", "complete", "startedAt", "submittedAt", "progressAt", "day", "durationSec", "heldMs", "device", "orderNumber", "customer", "orderDate", "handovers"];
+const snapshotOf = (rec) => {
+  const out = {};
+  for (const f of SNAPSHOT_FIELDS) if (rec[f] !== undefined) out[f] = rec[f];
+  return out;
+};
+// how many times the record was submitted (records from before 2026-12-24
+// have no `submits`: once)
+const submitsOf = (rec) => Math.max(1, ((rec && rec.submits) || []).length);
+// The update that drops an open pick: a re-pick goes back to the record it
+// was submitted as (its session's clientId is kept in repickDrops, so that
+// PDA is told); any other pick is discarded.
+function dropUpdate(rec, note, by, extra = {}) {
+  const now = new Date();
+  if (!rec.reopenPrev) return { $set: { status: DISCARDED, discardedAt: now, ...(note ? { discardNote: note } : {}), ...extra } };
+  const prev = rec.reopenPrev;
+  const $set = {};
+  const $unset = { reopen: "", reopenPrev: "", heldAt: "", heldBy: "" };
+  for (const f of SNAPSHOT_FIELDS) {
+    if (prev[f] !== undefined) $set[f] = prev[f];
+    else $unset[f] = "";
+  }
+  return { $set, $unset, $push: { repickDrops: { at: now, clientId: rec.clientId, picker: rec.picker, by: by || null, note: note || "dropped", totals: rec.totals } } };
+}
+async function dropOpen(d, rec, note, by, extra) {
+  const u = await d.collection(PICKS).updateOne({ _id: rec._id, status: PICKING }, dropUpdate(rec, note, by, extra));
+  return u.modifiedCount === 1;
+}
+// A PDA's clientId that is no longer any record's: a re-pick that was
+// dropped ("dropped"), or a session of a record picked again since ("past").
+async function formerClientId(d, clientId) {
+  if (!clientId) return null;
+  const r = await d.collection(PICKS).findOne(
+    { $or: [{ "repickDrops.clientId": clientId }, { pastClientIds: clientId }] },
+    { projection: { "repickDrops.clientId": 1 } },
+  );
+  if (!r) return null;
+  return { record: r, dropped: (r.repickDrops || []).some((x) => x.clientId === clientId) };
+}
+// The submitted record's counts on the order as it is now. A line keeps its
+// count by its key when the SKU is the same, else by its SKU (our own InFlow
+// orders key their lines by position); an item scanned as "not on the order"
+// that the order now lists counts for that line. Lines no longer on the
+// order come back as `removed` (the PDA tells the picker to take them out).
+function carryCounts(orderLines, recLines) {
+  const same = (a, b) => (codeKey(a.sku) ? codeKey(a.sku) === codeKey(b.sku) : !!codeKey(a.name) && codeKey(a.name) === codeKey(b.name));
+  const byKey = new Map(orderLines.map((l) => [l.key, l]));
+  const got = new Map();
+  const add = (line, r) => {
+    const cur = got.get(line.key) || { key: line.key, picked: 0, reason: "", scans: [], taps: 0 };
+    cur.picked += Math.max(0, Number(r.picked) || 0);
+    cur.reason = cur.reason || r.reason || "";
+    cur.scans = cur.scans.concat(r.scans || []);
+    cur.taps += Math.max(0, Number(r.tapped) || 0);
+    got.set(line.key, cur);
+  };
+  const removed = [];
+  const extras = [];
+  const later = [];
+  const all = recLines || [];
+  for (const r of all.filter((x) => !x.extra)) {
+    const l = byKey.get(r.key);
+    if (l && same(l, r) && !got.has(l.key)) add(l, r);
+    else later.push(r);
+  }
+  for (const r of later) {
+    const l = orderLines.find((x) => !got.has(x.key) && same(x, r));
+    if (l) add(l, r);
+    else if (Number(r.picked) > 0) removed.push({ sku: r.sku, name: r.name, picked: Number(r.picked) });
+  }
+  for (const r of all.filter((x) => x.extra && Number(x.picked) > 0)) {
+    const l = codeKey(r.sku) ? orderLines.find((x) => codeKey(x.sku) === codeKey(r.sku)) : null;
+    if (l) add(l, r);
+    else extras.push({ key: r.key, extra: true, sku: r.sku, name: r.name, location: r.location || "", picked: r.picked, reason: "", scans: r.scans || [], taps: r.tapped || 0 });
+  }
+  return { sent: [...got.values(), ...extras], removed };
+}
+// What a re-submit changed, by SKU: picked from → to, and the ordered
+// quantity when the order itself changed.
+function changesOf(prevLines, lines) {
+  const sum = (list) => {
+    const m = new Map();
+    for (const l of list || []) {
+      const k = codeKey(l.sku) || "N:" + codeKey(l.name);
+      const c = m.get(k) || { sku: l.sku, name: l.name, extra: !!l.extra, ordered: 0, picked: 0 };
+      c.ordered += Number(l.ordered) || 0;
+      c.picked += Number(l.picked) || 0;
+      c.extra = c.extra && !!l.extra;
+      m.set(k, c);
+    }
+    return m;
+  };
+  const a = sum(prevLines);
+  const b = sum(lines);
+  const out = [];
+  for (const k of new Set([...a.keys(), ...b.keys()])) {
+    const x = a.get(k);
+    const y = b.get(k);
+    const from = x ? x.picked : 0;
+    const to = y ? y.picked : 0;
+    const of = x ? x.ordered : 0;
+    const ot = y ? y.ordered : 0;
+    if (from === to && of === ot) continue;
+    const l = y || x;
+    out.push({ sku: l.sku, name: l.name, ...(l.extra ? { extra: true } : {}), from, to, ...(of !== ot ? { orderedFrom: of, orderedTo: ot } : {}) });
+  }
+  return out.slice(0, 200);
+}
 
 const actor = (req) => (req.user && req.user.username) || null;
 const clean = (v) => String(v == null ? "" : v).replace(/\s+/g, " ").trim();
@@ -746,14 +870,76 @@ router.post("/start", PICK, async (req, res) => {
             message: `${cur.picker} has an unfinished pick of ${r.order.number}`,
           });
         }
-        await d.collection(PICKS).updateOne(
-          { _id: cur._id, status: PICKING },
-          { $set: { status: DISCARDED, discardedAt: now, discardNote: `started over by ${me}` } },
-        );
+        await dropOpen(d, cur, `started over by ${me}`, me);
       } else if (cur) {
         // the picker's own unfinished pick: carry on (the PDA asks), or start over
         if (b.fresh !== true) return carryOn(cur);
-        await d.collection(PICKS).updateOne({ _id: cur._id, status: PICKING }, { $set: { status: DISCARDED, discardedAt: now, discardNote: "started over" } });
+        await dropOpen(d, cur, "started over", me);
+      }
+      // Pick again (2026-12-24): one record per order — the order's latest
+      // submitted record is picked again, with its counts (the PDA sends
+      // reopen: true; older pages still get a new record)
+      if (b.reopen === true) {
+        const last = await d.collection(PICKS).find({ source: r.order.source, orderId: r.order.id, ...SUBMITTED_Q }).sort({ submittedAt: -1 }).limit(1).next();
+        if (last) {
+          const a = last.zohoAdjustment;
+          if (a && a.status === "pending" && +now - new Date(a.at) < ADJUST_STALE_MS) {
+            return res.status(409).json({ success: false, message: `The Zoho stock of the last pick of ${r.order.number} is still being deducted — try again in a minute` });
+          }
+          const { sent, removed } = carryCounts(lines, last.lines);
+          const out = pickLines(lines, sent, false);
+          const totals = totalsOf(out);
+          let rec;
+          try {
+            const u = await d.collection(PICKS).findOneAndUpdate(
+              { _id: last._id, ...SUBMITTED_Q },
+              {
+                $set: {
+                  status: PICKING,
+                  clientId,
+                  picker: me,
+                  orderNumber: r.order.number,
+                  customer: r.order.customer,
+                  orderDate: r.order.date,
+                  lines: out,
+                  totals,
+                  complete: totals.short === 0,
+                  startedAt: now,
+                  submittedAt: null,
+                  progressAt: null,
+                  day: melbourneDay(now),
+                  durationSec: null,
+                  device: clean(req.get("user-agent")).slice(0, 200),
+                  reopen: { at: now, by: me, n: submitsOf(last) + 1, prevSubmittedAt: last.submittedAt || null, prevPicker: last.picker || null },
+                  reopenPrev: snapshotOf(last),
+                },
+                $unset: { heldAt: "", heldBy: "", heldMs: "" },
+                ...(last.clientId ? { $push: { pastClientIds: last.clientId } } : {}),
+              },
+              { returnDocument: "after" },
+            );
+            rec = u && (u.value !== undefined ? u.value : u);
+          } catch (e) {
+            if (!(e && e.code === 11000)) throw e;
+            // another PDA opened this order a moment ago
+            const other = await d.collection(PICKS).findOne({ source: r.order.source, orderId: r.order.id, status: PICKING });
+            if (other && other.picker !== me) {
+              return res.json({ success: true, order: r.order, locked: lockInfo(other), message: `${other.picker} is picking ${r.order.number}` });
+            }
+            throw e;
+          }
+          if (!rec || !rec._id) return res.status(409).json({ success: false, message: "Someone else just opened this order — try again" });
+          const { previousPicks, inProgress } = await orderPicks(d, r.order, clientId);
+          return res.json({
+            success: true,
+            order: r.order,
+            lines,
+            previousPicks,
+            inProgress,
+            shortReasons: SHORT_REASONS,
+            reopened: { ...carryOf(rec), n: rec.reopen.n, prevSubmittedAt: rec.reopen.prevSubmittedAt, prevPicker: rec.reopen.prevPicker, removed },
+          });
+        }
       }
       const out = pickLines(lines, [], false);
       const totals = totalsOf(out);
@@ -820,7 +1006,11 @@ router.post("/progress", PICK, async (req, res) => {
     if (!clientId) return res.status(400).json({ success: false, message: "Bad pick id" });
     const d = await db();
     const rec = await d.collection(PICKS).findOne({ clientId }, { projection: { status: 1, picker: 1, lines: 1, discardNote: 1, heldAt: 1, heldMs: 1, handovers: 1 } });
-    if (!rec) return res.status(404).json({ success: false, message: "Pick not found" });
+    if (!rec) {
+      const former = await formerClientId(d, clientId);
+      if (former) return res.json({ success: true, ignored: former.dropped ? DISCARDED : SUBMITTED, note: former.dropped ? "dropped" : "picked again since" });
+      return res.status(404).json({ success: false, message: "Pick not found" });
+    }
     if (rec.picker !== actor(req)) {
       // a colleague took this pick over: this PDA's copy is dead
       if ((rec.handovers || []).some((h) => h.from === actor(req))) return res.json({ success: true, ignored: "taken", note: `taken over by ${rec.picker}` });
@@ -857,12 +1047,10 @@ router.post("/discard", PICK, async (req, res) => {
     const clientId = validClientId((req.body || {}).clientId);
     if (!clientId) return res.status(400).json({ success: false, message: "Bad pick id" });
     const d = await db();
-    const now = new Date();
-    const u = await d.collection(PICKS).updateOne(
-      { clientId, picker: actor(req), status: PICKING },
-      { $set: { status: DISCARDED, discardedAt: now } },
-    );
-    return res.json({ success: true, discarded: u.modifiedCount === 1 });
+    // a re-pick (2026-12-24) goes back to the pick it was submitted as
+    const rec = await d.collection(PICKS).findOne({ clientId, picker: actor(req), status: PICKING });
+    const ok = rec ? await dropOpen(d, rec, rec.reopenPrev ? "discarded on the PDA" : "", actor(req)) : false;
+    return res.json({ success: true, discarded: ok, ...(ok && rec.reopenPrev ? { restored: true } : {}) });
   } catch (e) {
     console.error("Picking discard error:", e);
     return res.status(500).json({ success: false, message: "Couldn't discard the pick" });
@@ -890,7 +1078,9 @@ router.post("/discard", PICK, async (req, res) => {
 //   2026-12-22: "it might be a replacement to another item in the same
 //   order" — the replaced line is short, so it isn't deducted)
 // - a later pick of the same order deducts only what is more than the
-//   order's earlier adjustments (never adds stock back)
+//   order's earlier adjustments; since 2026-12-24 a re-submit of the same
+//   record also adds back what is less (an item came off the order, or its
+//   quantity went down) — up to what that record deducted
 // - the result is kept on the pick record (zohoAdjustment); a failure never
 //   undoes the submit — a supervisor retries from Pick Records
 const ADJUSTMENT_REASON = "Inflow Sales Order";
@@ -922,31 +1112,72 @@ async function planAdjustment(d, rec) {
   const anyCase = new Map();
   for (const r of rows) if (!anyCase.has(codeKey(r.sku))) anyCase.set(codeKey(r.sku), r);
 
-  // already deducted for this order by its earlier picks
-  const earlier = await d.collection(PICKS)
-    .find({ source: rec.source, orderId: rec.orderId, _id: { $ne: rec._id }, "zohoAdjustment.status": "done" }, { projection: { "zohoAdjustment.lines": 1 } })
+  // Already deducted for this order, net of what was added back: this
+  // record's earlier submits (zohoAdjustments, 2026-12-24) and the order's
+  // other records (picked again before one record per order).
+  const others = await d.collection(PICKS)
+    .find({ source: rec.source, orderId: rec.orderId, _id: { $ne: rec._id } }, { projection: { zohoAdjustment: 1, zohoAdjustments: 1 } })
     .toArray();
-  const done = new Map();
-  for (const p of earlier) for (const l of p.zohoAdjustment.lines || []) done.set(l.itemId, (done.get(l.itemId) || 0) + Number(l.qty || 0));
+  const tally = (map, adjs) => {
+    for (const a of adjs) {
+      if (!a || a.status !== "done") continue;
+      const bump = (l, q) => {
+        const id = String(l.itemId);
+        const c = map.get(id) || { qty: 0, sku: l.sku, name: l.name };
+        c.qty += q;
+        map.set(id, c);
+      };
+      for (const l of a.lines || []) bump(l, Number(l.qty || 0));
+      for (const l of a.returned || []) bump(l, -Number(l.qty || 0));
+    }
+  };
+  const own = new Map();
+  const other = new Map();
+  tally(own, rec.zohoAdjustments || []);
+  for (const p of others) tally(other, [p.zohoAdjustment, ...(p.zohoAdjustments || [])]);
 
   const byItem = new Map();
+  const seen = new Set(); // Zoho items still picked, linked or not
   const skipped = [...notOnOrder];
   for (const l of picked) {
     const sku = clean(l.sku);
     const it = sku ? exact.get(sku) || anyCase.get(codeKey(sku)) : null;
+    if (it && it.itemId) seen.add(String(it.itemId));
     const why = !sku ? "No SKU" : !it ? "Not in the stock register" : !it.itemId ? "No Zoho item" : it.active !== true ? "Inactive in Zoho" : "";
     if (why) { skipped.push({ sku, name: l.name, qty: sold(l), why }); continue; }
-    const cur = byItem.get(it.itemId) || { itemId: it.itemId, sku: it.sku, name: it.name || l.name, qty: 0 };
+    const id = String(it.itemId);
+    const cur = byItem.get(id) || { itemId: it.itemId, sku: it.sku, name: it.name || l.name, qty: 0 };
     cur.qty += sold(l);
-    byItem.set(it.itemId, cur);
+    byItem.set(id, cur);
   }
+  // per item: this pick's count against what is already out — more is
+  // deducted; less is added back, up to what THIS record took (a count
+  // another record deducted is never added back from here)
   const lines = [];
-  for (const x of byItem.values()) {
-    const left = x.qty - (done.get(x.itemId) || 0);
+  const returned = [];
+  for (const [id, x] of byItem) {
+    const o = (own.get(id) || {}).qty || 0;
+    const left = x.qty - o - ((other.get(id) || {}).qty || 0);
+    const back = left < 0 ? Math.min(-left, Math.max(0, o)) : 0;
     if (left > 0) lines.push({ ...x, qty: left });
+    else if (back > 0) returned.push({ ...x, qty: back });
     else skipped.push({ sku: x.sku, name: x.name, qty: x.qty, why: "Already deducted by an earlier pick" });
   }
-  return { lines, skipped };
+  // deducted by an earlier submit of this record and no longer picked at all
+  // (the item came off the order): all of it back
+  const gone = [...own].filter(([id, c]) => !seen.has(id) && c.qty > 0);
+  if (gone.length) {
+    const regs = await d.collection(STOCK_ITEMS)
+      .find({ itemId: { $in: gone.map(([id]) => id) } }, { projection: { itemId: 1, active: 1, sku: 1, name: 1 } })
+      .toArray();
+    const byId = new Map(regs.map((r) => [String(r.itemId), r]));
+    for (const [id, c] of gone) {
+      const it = byId.get(id);
+      if (!it || it.active !== true) { skipped.push({ sku: c.sku, name: c.name, qty: c.qty, why: "Inactive in Zoho", back: true }); continue; }
+      returned.push({ itemId: it.itemId, sku: it.sku || c.sku, name: it.name || c.name, qty: c.qty });
+    }
+  }
+  return { lines, returned, skipped };
 }
 
 // Claims the record (so a repeated submit or two retries can't post twice),
@@ -974,32 +1205,40 @@ async function adjustInflowPick(d, recId, by) {
   }
   let out;
   try {
-    const { lines, skipped } = await planAdjustment(d, rec);
-    if (!lines.length) {
+    const { lines, returned, skipped } = await planAdjustment(d, rec);
+    if (!lines.length && !returned.length) {
       out = { status: "skipped", message: "Nothing to deduct in Zoho", skipped };
     } else {
+      // a re-submit (2026-12-24) says which pick of the order it is
+      const n = (rec.submits || []).length;
       const payload = {
         date: melbourneDay(rec.submittedAt ? new Date(rec.submittedAt) : now),
         reason: ADJUSTMENT_REASON,
-        description: rec.orderNumber,
+        description: n > 1 ? `${rec.orderNumber} (pick ${n})` : rec.orderNumber,
         adjustment_type: "quantity",
-        line_items: lines.map((l) => ({ item_id: l.itemId, quantity_adjusted: -l.qty })),
+        line_items: [
+          ...lines.map((l) => ({ item_id: l.itemId, quantity_adjusted: -l.qty })),
+          ...returned.map((l) => ({ item_id: l.itemId, quantity_adjusted: l.qty })),
+        ],
       };
       const resp = await zohoPost(`https://www.zohoapis.com/inventory/v1/inventoryadjustments?organization_id=${ZOHO_ORG_ID}`, payload);
       const adj = resp && resp.inventory_adjustment;
       if (adj && adj.inventory_adjustment_id) {
-        out = { status: "done", id: String(adj.inventory_adjustment_id), number: adj.reference_number || "", lines, skipped };
+        out = { status: "done", id: String(adj.inventory_adjustment_id), number: adj.reference_number || "", lines, returned, skipped };
       } else {
         const z = (resp && (resp.error || resp)) || {};
         const msg = clean(z.message || (typeof z === "string" ? z : "") || "Zoho did not return an adjustment");
-        out = { status: "failed", error: msg.slice(0, 300), lines, skipped };
+        out = { status: "failed", error: msg.slice(0, 300), lines, returned, skipped };
       }
     }
   } catch (e) {
     out = { status: "failed", error: clean((e && e.message) || e).slice(0, 300) };
   }
   out = { ...out, at: new Date(), by };
-  await d.collection(PICKS).updateOne({ _id: rec._id }, { $set: { zohoAdjustment: out } });
+  // the claim still stands: the outcome is the record's; if the record was
+  // picked again meanwhile, it goes in its history (never lost)
+  const w = await d.collection(PICKS).updateOne({ _id: rec._id, "zohoAdjustment.status": "pending", "zohoAdjustment.at": now }, { $set: { zohoAdjustment: out } });
+  if (!w.matchedCount) await d.collection(PICKS).updateOne({ _id: rec._id }, { $push: { zohoAdjustments: out } });
   if (out.status === "failed") console.error(`Pick ${rec.orderNumber}: Zoho adjustment failed — ${out.error}`);
   return out;
 }
@@ -1017,6 +1256,17 @@ router.post("/submit", PICK, async (req, res) => {
     const d = await db();
     const existing = clientId ? await d.collection(PICKS).findOne({ clientId }) : null;
     if (isSubmitted(existing)) return res.json({ success: true, duplicate: true, record: existing });
+    if (!existing && clientId) {
+      // a re-pick that was dropped, or a pick whose record was picked again since
+      const former = await formerClientId(d, clientId);
+      if (former && former.dropped) {
+        return res.status(409).json({ success: false, taken: true, message: "This pick was dropped (released or started over) — open the order again" });
+      }
+      if (former) {
+        const record = await d.collection(PICKS).findOne({ _id: former.record._id });
+        return res.json({ success: true, duplicate: true, record });
+      }
+    }
     if (existing && existing.picker !== actor(req)) {
       if ((existing.handovers || []).some((h) => h.from === actor(req))) {
         return res.status(409).json({ success: false, taken: true, message: `${existing.picker} took this pick over — it can't be submitted here` });
@@ -1060,12 +1310,32 @@ router.post("/submit", PICK, async (req, res) => {
     };
 
     if (fields.heldMs === undefined) delete fields.heldMs;
+    // every submit is listed (2026-12-24); a re-pick also says what changed
+    const entry = { n: 1, at: now, by: actor(req), startedAt: startedAt || null, durationSec: fields.durationSec, totals };
     let id;
     if (existing) {
-      await d.collection(PICKS).updateOne({ _id: existing._id, status: PICKING }, { $set: fields, $unset: { heldAt: "", heldBy: "" } });
+      const update = { $set: fields, $unset: { heldAt: "", heldBy: "" }, $push: { submits: entry } };
+      if (existing.reopen) {
+        const prev = existing.reopenPrev || {};
+        // a record from before 2026-12-24: its first submit, from what it was
+        const first = (existing.submits || []).length ? [] : [{ n: 1, at: prev.submittedAt || null, by: prev.picker || null, startedAt: prev.startedAt || null, durationSec: prev.durationSec == null ? null : prev.durationSec, totals: prev.totals || null }];
+        entry.n = existing.reopen.n || submitsOf(existing) + 1;
+        entry.changes = changesOf(prev.lines, out);
+        update.$push = { submits: { $each: [...first, entry] } };
+        // the last submit's Zoho adjustment joins the history; this one is new
+        if (existing.zohoAdjustment) {
+          update.$push.zohoAdjustments = existing.zohoAdjustment;
+          update.$unset.zohoAdjustment = "";
+        }
+        update.$unset.reopen = "";
+        update.$unset.reopenPrev = "";
+      }
+      const u = await d.collection(PICKS).updateOne({ _id: existing._id, status: PICKING, clientId }, update);
+      // released / started over on the server just now
+      if (!u.matchedCount) return res.status(409).json({ success: false, taken: true, message: "This pick was released or taken over — open the order again" });
       id = existing._id;
     } else {
-      const doc = { ...(clientId ? { clientId } : {}), source: r.order.source, orderId: r.order.id, picker: actor(req), startedAt, ...fields };
+      const doc = { ...(clientId ? { clientId } : {}), source: r.order.source, orderId: r.order.id, picker: actor(req), startedAt, ...fields, submits: [entry] };
       id = (await d.collection(PICKS).insertOne(doc)).insertedId;
     }
     // InFlow: the stock leaves Zoho too (the pick is saved whatever happens)
@@ -1102,7 +1372,9 @@ router.get("/status", PICK, async (req, res) => {
         .limit(1)
         .next(),
     ]);
-    const picks = await d.collection(PICKS).countDocuments({ source, orderId, ...SUBMITTED_Q });
+    // how many times the order was submitted (one record can hold several, 2026-12-24)
+    const subs = await d.collection(PICKS).find({ source, orderId, ...SUBMITTED_Q }, { projection: { "submits.n": 1 } }).toArray();
+    const picks = subs.reduce((n, p) => n + submitsOf(p), 0);
     return res.json({
       success: true,
       open: open ? { ...lockInfo(open), locked: isLocking(open), mine: open.picker === actor(req) } : null,
@@ -1120,15 +1392,13 @@ router.post("/records/:id/release", RELEASE, async (req, res) => {
   try {
     if (!ObjectId.isValid(req.params.id)) return res.status(400).json({ success: false, message: "Bad id" });
     const d = await db();
-    const now = new Date();
-    const u = await d.collection(PICKS).findOneAndUpdate(
-      { _id: new ObjectId(req.params.id), status: PICKING },
-      { $set: { status: DISCARDED, discardedAt: now, discardNote: `released by ${actor(req)}`, releasedBy: actor(req) } },
-      { returnDocument: "after" },
-    );
-    const record = u && (u.value !== undefined ? u.value : u);
-    if (!record) return res.status(409).json({ success: false, message: "This pick is not open any more" });
-    return res.json({ success: true, record });
+    const _id = new ObjectId(req.params.id);
+    const open = await d.collection(PICKS).findOne({ _id, status: PICKING });
+    // a re-pick (2026-12-24) goes back to the pick it was submitted as
+    const ok = open ? await dropOpen(d, open, `released by ${actor(req)}`, actor(req), { releasedBy: actor(req) }) : false;
+    if (!ok) return res.status(409).json({ success: false, message: "This pick is not open any more" });
+    const record = await d.collection(PICKS).findOne({ _id }, { projection: { reopenPrev: 0 } });
+    return res.json({ success: true, record, ...(open.reopenPrev ? { restored: true } : {}) });
   } catch (e) {
     console.error("Picking release error:", e);
     return res.status(500).json({ success: false, message: "Couldn't release the pick" });
@@ -1147,7 +1417,7 @@ router.get("/mine", PICK, async (req, res) => {
         .toArray(),
       // unfinished, any day in the last week — carried on from any PDA
       d.collection(PICKS)
-        .find({ picker: actor(req), status: PICKING, startedAt: { $gte: new Date(Date.now() - RESUME_MS) } }, { projection: { lines: 0, device: 0 } })
+        .find({ picker: actor(req), status: PICKING, startedAt: { $gte: new Date(Date.now() - RESUME_MS) } }, { projection: { lines: 0, device: 0, reopenPrev: 0 } })
         .sort({ startedAt: -1 })
         .limit(20)
         .toArray(),
@@ -1189,7 +1459,7 @@ router.get("/records", VIEW, async (req, res) => {
     const [total, records, pickers] = await Promise.all([
       d.collection(PICKS).countDocuments(q),
       // newest first by when the pick was opened (the _id is made then)
-      d.collection(PICKS).find(q, { projection: { "lines.scans": 0, device: 0 } }).sort({ _id: -1 }).skip((page - 1) * pageSize).limit(pageSize).toArray(),
+      d.collection(PICKS).find(q, { projection: { "lines.scans": 0, device: 0, reopenPrev: 0 } }).sort({ _id: -1 }).skip((page - 1) * pageSize).limit(pageSize).toArray(),
       d.collection(PICKS).aggregate([{ $group: { _id: "$picker" } }, { $sort: { _id: 1 } }]).toArray(),
     ]);
     return res.json({ success: true, page, pageSize, total, records, pickers: pickers.map((p) => p._id).filter(Boolean) });
@@ -1227,7 +1497,7 @@ router.get("/records/:id", VIEW, async (req, res) => {
   try {
     if (!ObjectId.isValid(req.params.id)) return res.status(400).json({ success: false, message: "Bad id" });
     const d = await db();
-    const record = await d.collection(PICKS).findOne({ _id: new ObjectId(req.params.id) });
+    const record = await d.collection(PICKS).findOne({ _id: new ObjectId(req.params.id) }, { projection: { reopenPrev: 0 } });
     if (!record) return res.status(404).json({ success: false, message: "Pick record not found" });
     return res.json({ success: true, record });
   } catch (e) {
@@ -1239,4 +1509,4 @@ router.get("/records/:id", VIEW, async (req, res) => {
 // tests: a stand-in for the Zoho POST
 router.__setZohoPost = (fn) => { zohoPost = fn || handleZohoInventoryPostRequest; };
 module.exports = router;
-module.exports._internals = { codeKey, binOf, zohoCandidates, inflowCandidates, loadOrder, withLocations, pickLines, totalsOf, SHORT_REASONS };
+module.exports._internals = { codeKey, binOf, zohoCandidates, inflowCandidates, loadOrder, withLocations, pickLines, totalsOf, SHORT_REASONS, carryCounts, changesOf, planAdjustment };
