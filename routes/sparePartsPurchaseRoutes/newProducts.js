@@ -193,6 +193,29 @@ Object.assign(BRANDS, {
   // Zenfone 3 Max (ZC520TL) Compatible …", Compatible Model "Asus Zenfone 3 Max")
   ASUS: otherBrand({ label: "ASUS", deviceBrand: "Other", onlySeries: ["Asus"], words: ["asus"], display: (m) => `Asus ${withCodes(m)}`, cm: (m, s) => `Asus ${s}`, categoryPrefix: "Asus ", modelHint: "e.g. Zenfone 11 Ultra, ROG Phone 9" }),
 });
+// Every other brand the register has (user 2026-12-24, "the brand option need
+// to have all the brand in our system"): HTC, LG and Microsoft are Device
+// Brands of their own; Honor, Nintendo, Nothing, Optus, TCL, Telstra, Vivo and
+// ZTE are Device Brand "Other" with the brand as the Device Series, like ASUS.
+// Their parts' Compatible Models all read "<Brand> <model>" ("HTC One M9",
+// "LG G6", "Microsoft Surface Pro 4", "Vivo Y20s", "Nintendo Switch Lite"), and
+// so do their names.
+const plainBrand = (label, extra) => otherBrand({
+  label, words: [label.toLowerCase()], display: (m) => `${label} ${withCodes(m)}`, cm: (m, s) => `${label} ${s}`, categoryPrefix: `${label} `, ...extra,
+});
+Object.assign(BRANDS, {
+  HTC: plainBrand("HTC", { modelHint: "e.g. One M9, Desire 820" }),
+  LG: plainBrand("LG", { modelHint: "e.g. G6, K51" }),
+  Microsoft: plainBrand("Microsoft", { modelHint: "e.g. Surface Pro 9, Surface Go 3" }),
+  Honor: plainBrand("Honor", { deviceBrand: "Other", onlySeries: ["Honor"], modelHint: "e.g. Magic 8 Pro 5G, X9D 5G" }),
+  Nintendo: plainBrand("Nintendo", { deviceBrand: "Other", onlySeries: ["Nintendo"], modelHint: "e.g. Switch 2, Switch OLED" }),
+  Nothing: plainBrand("Nothing", { deviceBrand: "Other", onlySeries: ["Nothing"], modelHint: "e.g. Phone 3A" }),
+  Optus: plainBrand("Optus", { deviceBrand: "Other", onlySeries: ["Optus"], modelHint: "e.g. X Pro" }),
+  TCL: plainBrand("TCL", { deviceBrand: "Other", onlySeries: ["TCL"], modelHint: "e.g. 20 Pro 5G" }),
+  Telstra: plainBrand("Telstra", { deviceBrand: "Other", onlySeries: ["Telstra"], modelHint: "e.g. Evoke Plus 2" }),
+  Vivo: plainBrand("Vivo", { deviceBrand: "Other", onlySeries: ["Vivo"], modelHint: "e.g. Y20s, V11" }),
+  ZTE: plainBrand("ZTE", { deviceBrand: "Other", onlySeries: ["ZTE"], modelHint: "e.g. Blade A7s (2020), T86" }),
+});
 // The Device Series for a set of Compatible Models ("; "-joined, like the
 // other brands' items); "" when the brand has no series rule.
 function seriesFor(cfg, models) {
@@ -288,14 +311,17 @@ function brandItems(db, brand) {
 async function brandsItems(db, brands) {
   const out = new Map(brands.map((b) => [b, []]));
   if (!brands.length) return out;
-  const byDevice = new Map(brands.map((b) => [BRANDS[b].deviceBrand.toLowerCase(), b]));
+  const byDevice = new Map();
+  for (const b of brands) {
+    const k = BRANDS[b].deviceBrand.toLowerCase();
+    byDevice.set(k, [...(byDevice.get(k) || []), b]);
+  }
   const items = await db.collection(ITEMS).find(
     { deviceBrand: { $in: brands.map((b) => new RegExp(`^${BRANDS[b].deviceBrand}$`, "i")) }, active: { $ne: false }, scope: { $ne: TE_SCOPE } },
     { projection: { _id: 0, itemId: 1, sku: 1, name: 1, classification: 1, subClassification: 1, quality: 1, compatibleModels: 1, archived: 1, imageId: 1, scope: 1, deviceBrand: 1, "metrics.available": 1 } },
   ).toArray();
   for (const it of items) {
-    const b = byDevice.get(String(it.deviceBrand || "").toLowerCase());
-    if (b) out.get(b).push(it);
+    for (const b of byDevice.get(String(it.deviceBrand || "").toLowerCase()) || []) out.get(b).push(it);
   }
   return out;
 }
@@ -846,6 +872,7 @@ router.get("/", VIEW, async (req, res, next) => {
         value: b,
         label: BRANDS[b].label,
         deviceBrand: BRANDS[b].deviceBrand,
+        onlySeries: BRANDS[b].onlySeries || null,
         // the Add Model dialog: the series to pick from, field hints, the
         // brand's own words (dropped from a model name) and how a new store
         // category's name starts
@@ -890,12 +917,15 @@ router.get("/", VIEW, async (req, res, next) => {
 router.get("/edit-context", CREATE, async (req, res, next) => {
   try {
     const asked = str(req.query.brand).toLowerCase();
-    const brand = Object.keys(BRANDS).find((b) => b.toLowerCase() === asked || BRANDS[b].deviceBrand.toLowerCase() === asked) || "";
+    const exact = Object.keys(BRANDS).find((b) => b.toLowerCase() === asked);
+    // a Device Brand several brands share (Other: ASUS, Vivo, …) reads all their models
+    const keys = exact ? [exact] : brandKeysOf(asked);
+    const brand = keys[0] || "";
     const db = await connectToDatabase();
     const [models, qualities, byClass, classifications] = await Promise.all([
-      brand
+      keys.length
         ? db.collection(MODELS).find(
-          { brand, active: { $ne: false } },
+          { brand: { $in: keys }, active: { $ne: false } },
           { projection: { brand: 1, series: 1, model: 1, compatibleModel: 1, codes: 1, aliases: 1, categoryId: 1, categoryName: 1, categoryPath: 1 } },
         ).sort({ seriesOrder: 1, series: 1, sortKey: 1, model: 1 }).toArray()
         : [],
@@ -903,18 +933,18 @@ router.get("/edit-context", CREATE, async (req, res, next) => {
       qualitiesByClassification(db),
       classificationOptions(db),
     ]);
-    const cfg = BRANDS[brand];
     return res.json({
       success: true,
       brand,
       brands: Object.keys(BRANDS).map((b) => ({
         value: b,
         deviceBrand: BRANDS[b].deviceBrand,
+        onlySeries: BRANDS[b].onlySeries || null,
         words: BRANDS[b].words || [],
         nameLead: BRANDS[b].namePrefix({ brand: b, model: "", codes: [] }).replace(/\s*Compatible$/i, "").trim(),
       })),
       // as GET / sends them (nameModel = the model in an item name)
-      rows: models.map((m) => ({ ...m, _id: String(m._id), nameModel: { full: cfg.namePrefix(m).replace(/\s*Compatible$/i, "").trim(), short: withCodes(m) } })),
+      rows: models.map((m) => ({ ...m, _id: String(m._id), nameModel: { full: BRANDS[m.brand].namePrefix(m).replace(/\s*Compatible$/i, "").trim(), short: withCodes(m) } })),
       qualities,
       qualitiesByClass: byClass,
       classifications,
@@ -1332,13 +1362,14 @@ function cleanModels(raw) {
 // order keep Zoho's text.
 async function seriesForList(db, deviceBrand, models, current) {
   let out = current;
-  const brand = Object.keys(BRANDS).find((b) => BRANDS[b].deviceBrand.toLowerCase() === str(deviceBrand).toLowerCase());
-  if (!brand || !models.length) return current;
-  const cfg = BRANDS[brand];
+  const keys = brandKeysOf(deviceBrand);
+  if (!keys.length || !models.length) return current;
+  const cfg = BRANDS[keys[0]];
   if (cfg.series) {
     out = seriesFor(cfg, models) || current;
   } else {
-    const onPage = await db.collection(MODELS).find({ brand, active: { $ne: false } }, { projection: { model: 1, compatibleModel: 1, aliases: 1, series: 1 } }).toArray();
+    // Other's brands (ASUS, Vivo, …) share the Device Brand: all their models
+    const onPage = await db.collection(MODELS).find({ brand: { $in: keys }, active: { $ne: false } }, { projection: { model: 1, compatibleModel: 1, aliases: 1, series: 1 } }).toArray();
     const seriesOf = models.map((x) => { const k = modelKey(x); const m = onPage.find((p) => modelKeysOf(p).includes(k)); return m ? str(m.series) : null; });
     const known = seriesOf.filter(Boolean);
     const keep = seriesOf.includes(null) ? splitList(current) : [];
