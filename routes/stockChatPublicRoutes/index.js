@@ -127,7 +127,7 @@ const FEED_NOTE =
   "One row per unit that is In Stock at iMobile or at Exyon (our warehouse partner). Units Exyon has already sold " +
   "or is picking are left out. Units assigned to Exyon but not counted in there yet are marked " +
   "(exyonReceived false / \"Exyon (not received yet)\"). " +
-  "Grades: A+ 100% Battery, A, B, C, D (Exyon's grade for units at Exyon); empty = ungraded. " +
+  "Grades: A+ 100% Battery, A, B, C (Exyon's grade for units at Exyon); empty = ungraded. Grade D is not sold and not listed. " +
   "heldByChatOrders = units of that row reserved by open customer chat orders. No prices.";
 const melTime = (d) => new Date(d).toLocaleString("en-AU", { timeZone: "Australia/Melbourne", day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
 const csvCell = (v) => {
@@ -240,7 +240,7 @@ const TOOLS = [
       properties: {
         query: { type: "string", description: "Words the brand or model name must ALL contain, e.g. 'iphone 14 pro', 'ipad 9th gen cellular'." },
         storage: { type: "string", description: "Optional exact storage, e.g. '128GB'." },
-        grade: { type: "string", description: "Optional grade as listed: 'A+ 100% Battery', 'A', 'B', 'C', 'D' or 'Ungraded'." },
+        grade: { type: "string", description: "Optional grade as listed: 'A+ 100% Battery', 'A', 'B', 'C' or 'Ungraded'." },
         color: { type: "string", description: "Optional colour words, e.g. 'black'." },
       },
     },
@@ -317,7 +317,7 @@ const TOOLS = [
             properties: {
               model: { type: "string" },
               storage: { type: "string" },
-              grade: { type: "string", description: "A+ 100% Battery, A, B, C, D or Ungraded (A++ / A+ → A, B+ → B, C+ → C)." },
+              grade: { type: "string", description: "A+ 100% Battery, A, B, C or Ungraded (A++ / A+ → A, B+ → B, C+ → C)." },
               color: { type: "string" },
               qty: { type: "integer", description: "How many they want, only when they said a number." },
             },
@@ -349,8 +349,8 @@ function systemPrompt(settings, channel = "web") {
       ? "- A row without a listed price shows 'Contact us' — the customer can still add it to an order and our team will quote the price, or message iMobile on WhatsApp. Never quote a price that isn't listed."
       : `- A row without a listed price shows 'Contact us' — tell the customer to ${contact} for that price. Never quote a price that isn't listed.`,
     `- Listed prices: ${settings.priceNote || "as shown"}.`,
-    "- Grades are as listed: 'A+ 100% Battery' (grade A+ or better with 100% battery health), A (A, A+ and A++), B (B and B+), C (C and C+), D, and 'Ungraded' (not graded yet). " +
-      "If a customer asks for A++, A+, B+ or C+, those are inside A, B or C — use that grade. Don't explain grades beyond this — suggest asking iMobile.",
+    "- Grades are as listed: 'A+ 100% Battery' (grade A+ or better with 100% battery health), A (A, A+ and A++), B (B and B+), C (C and C+), and 'Ungraded' (not graded yet). " +
+      "If a customer asks for A++, A+, B+ or C+, those are inside A, B or C — use that grade. We don't sell grade D — say so if asked. Don't explain grades beyond this — suggest asking iMobile.",
     channel === "web"
       ? "- You can't place orders yourself, hold stock, give discounts or promise delivery. To order, the customer taps 'Add' on the stock you show, then 'Place order' in the order bar at the bottom of the page; " +
         "our team confirms it and arranges delivery and payment. When someone wants to buy, show the rows they want (cards) so they can add them."

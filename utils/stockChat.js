@@ -13,7 +13,8 @@
 //     2026-11-17) — staff see how many in the preview;
 //   · graded the chat's way (user 2026-11-27, chatGrade below): Exyon's
 //     grade for a unit at Assigned To Exyon (ours when Exyon has none yet),
-//     grouped into A+ 100% Battery / A / B / C (D, E as they are);
+//     grouped into A+ 100% Battery / A / B / C (D, E as they are) — D is
+//     NOT sold any more (user 2026-12-21): those units are left out;
 //   · grouped by Model + Storage + that Grade + Colour with a quantity;
 //   · priced from our price list (Model + Storage + Grade; a blank storage
 //     or grade on a price row covers every storage / grade; a grade group is
@@ -86,9 +87,12 @@ const unitKey = (g) => [modelKey(g.model), storageKey(g.storage), gradeKey(g.gra
 //   A+ or A++ with 100% battery → "A+ 100% Battery" (priced at A+);
 //   A / A+ / A++ → "A", B / B+ → "B", C / C+ → "C"; D, E as they are;
 //   no grade → "" (Ungraded).
+// A unit whose chat grade is in NOT_SOLD_GRADES isn't offered at all (user
+// 2026-12-21: "we don't sell D grade anymore") — staff see the count.
 // AirPods / watches / Pencils never make the battery group — Exyon books a
 // blanket 100 per batch for them, not a reading.
 const GRADE_100 = "A+ 100% Battery";
+const NOT_SOLD_GRADES = new Set(["D"]);
 const GRADE_WORD = /^(A\+\+|A\+|A|B\+|B|C\+|C|D|E)$/i;
 const NO_BATTERY_GRADE = /airpods|耳机|pencil|watch|^pro \d+(st|nd|rd|th) gen/i;
 
@@ -277,10 +281,15 @@ async function buildSnapshot() {
     return st !== "gone";
   });
   let gradedByExyon = 0; // shown units graded by Exyon (staff preview)
+  let notSoldGrade = 0; // a grade we don't sell (D) → left out, counted for staff
   const groups = new Map();
   const unitList = []; // one row per unit, for the shared stock links only
   for (const d of available) {
     const grade = unitChatGrade(d, latest);
+    if (NOT_SOLD_GRADES.has(gradeKey(grade))) {
+      notSoldGrade += 1;
+      continue;
+    }
     const atExyon = d.location === LOCATION_EXYON;
     let exyonReceived = null; // unknown (Exyon not checked) / not at Exyon
     if (latest && atExyon) {
@@ -327,7 +336,8 @@ async function buildSnapshot() {
   const snapshot = {
     at: new Date(),
     groups: list,
-    units: available.length,
+    units: available.length - notSoldGrade,
+    notSoldGrade,
     hiddenAtExyon,
     unconfirmedAtExyon,
     gradedByExyon,
@@ -363,19 +373,53 @@ async function loadPriceIndex(db) {
   return idx;
 }
 
-// Exact Model + Storage + Grade first, then a row with a blank grade, a
-// blank storage, or both. A chat grade is priced at its own grade (A at A,
-// B at B …) and "A+ 100% Battery" at A+ — the A++ / B+ / C+ rows go unused.
-function priceFor(idx, g) {
+// The price row a group is priced by (null = none): exact Model + Storage +
+// Grade first, then a row with a blank grade, a blank storage, or both. A
+// chat grade is priced at its own grade (A at A, B at B …) and "A+ 100%
+// Battery" at A+ — the A++ / B+ / C+ rows go unused. An ungraded unit has
+// only the blank-grade rows (user 2026-12-21: no separate Ungraded price).
+function priceRowFor(idx, g) {
   const m = modelKey(g.model);
   const s = storageKey(g.storage);
   const gr = gradeKey(priceGrade(g.grade));
   if (!m) return null;
   for (const k of [[m, s, gr], [m, s, ""], [m, "", gr], [m, "", ""]]) {
     const hit = idx.get(k.join("|"));
-    if (hit && hit.price != null) return { price: hit.price, currency: hit.currency || "AUD" };
+    if (hit && hit.price != null) return hit;
   }
   return null;
+}
+function priceFor(idx, g) {
+  const hit = priceRowFor(idx, g);
+  return hit ? { price: hit.price, currency: hit.currency || "AUD" } : null;
+}
+
+// ── a price-list row, checked (the Stock Chat price tab + the Pricing page) ──
+// One row = Model + Storage + Grade (blank storage / grade = all of them).
+const PRICE_CURRENCIES = ["AUD", "HKD", "CNY", "USD"];
+function parsePriceRow(raw) {
+  const r = raw || {};
+  const model = clean(r.model).slice(0, 120);
+  const storage = clean(r.storage).slice(0, 40);
+  const grade = clean(r.grade).slice(0, 40);
+  const price = r.price === "" || r.price == null ? NaN : Number(String(r.price).replace(/[^0-9.]/g, ""));
+  const cur = String(r.currency || "AUD").trim().toUpperCase();
+  if (!model) return { error: "Model is required" };
+  if (!Number.isFinite(price) || price <= 0) return { error: `${model}: price must be a number above 0` };
+  if (price > 100000) return { error: `${model}: price must be under 100,000` };
+  if (!PRICE_CURRENCIES.includes(cur)) return { error: `${model}: currency must be one of ${PRICE_CURRENCIES.join(", ")}` };
+  return {
+    row: {
+      model,
+      storage,
+      grade,
+      price: Math.round(price * 100) / 100,
+      currency: cur,
+      modelKey: modelKey(model),
+      storageKey: storage ? storageKey(storage) : "",
+      gradeKey: grade ? gradeKey(grade) : "",
+    },
+  };
 }
 
 // A unit's cost in AUD; null when it has none (or no rate for its currency).
@@ -549,6 +593,196 @@ async function feedStock({ fresh = false } = {}) {
   };
 }
 
+// ── Pricing page (user 2026-12-21) ──────────────────────────────────
+// Refurbished Device → Pricing, grouped by model (user: "group the
+// record by models … see different grade and storage under it … only the
+// price following the stock chat grading rule"): every model in stock or
+// on the price list (hidden models left out), one row per storage, one cell
+// per chat grade group — "A+" is the A+ 100% Battery group (A+ / A++ with
+// 100% battery), A, B, C, then E if any (D isn't sold: no units, no column —
+// a D price row is left off too). The A++ / B+ / C+
+// rows (never read) and ungraded units (Contact us unless an all-grades row
+// covers them) stay off the grid. Stock = the chat snapshot; chat-order
+// holds are NOT taken off — a held unit still needs a price.
+// A cell: its own price row (priceId / price) or the price it takes from an
+// all-grades / all-storage row (`inherited`), the units in stock, how many
+// have no price (`missing`) or cost more than the price (`belowCost`), and
+// their cost in AUD at the Stock Chat settings' rates (staff only — never in
+// a customer answer).
+const PRICING_CATEGORY = [/^(apple\s+)?iphone|^se\s*\d/i, /ipad/i, /galaxy|samsung|^sm-/i, /pixel/i, /macbook/i, /watch/i, /airpods|pencil|耳机/i];
+const categoryRank = (m) => {
+  const i = PRICING_CATEGORY.findIndex((re) => re.test(clean(m)));
+  return i < 0 ? PRICING_CATEGORY.length : i;
+};
+// The same order, as the keys the Pricing page filters by.
+const PRICING_CATEGORY_KEYS = ["iphone", "ipad", "samsung", "pixel", "macbook", "watch", "audio", "other"];
+const BASE_GRADES = ["A+", "A", "B", "C"];
+const gradeRank = (g) => {
+  const i = ["A+", "A", "B", "C", "D", "E"].indexOf(g);
+  return i < 0 ? 99 : i;
+};
+const unusedGrade = (k) => (/^[A-E]\+/.test(k) && k !== "A+") || NOT_SOLD_GRADES.has(k);
+const round2 = (n) => Math.round(n * 100) / 100;
+// "64GB" < "128GB" < "1TB"; no storage first
+const storageGb = (k) => {
+  const m = String(k).match(/^(\d+(?:\.\d+)?)(GB|TB|MB)?$/);
+  if (!m) return k ? 1e9 : -1;
+  return Number(m[1]) * (m[2] === "TB" ? 1024 : m[2] === "MB" ? 1 / 1024 : 1);
+};
+
+async function pricingOverview({ fresh = false } = {}) {
+  const db = await connectToDatabase();
+  const [snap, rows, settings] = await Promise.all([
+    stockSnapshot({ fresh }),
+    db.collection(PRICES).find({}).toArray(),
+    getSettings(db),
+  ]);
+  const idx = new Map();
+  for (const r of rows) idx.set([r.modelKey, r.storageKey, r.gradeKey].join("|"), r);
+  const hidden = new Set((settings.hiddenModels || []).map(modelKey).filter(Boolean));
+  const fx = settings.fxToAud || {};
+
+  // iMobile / Exyon split per Model + Storage + Grade + Colour
+  const locs = new Map();
+  for (const u of snapUnits.get(snap) || []) {
+    const k = unitKey(u);
+    const l = locs.get(k) || { iMobile: 0, exyon: 0 };
+    l[u.location === "Exyon" ? "exyon" : "iMobile"] += 1;
+    locs.set(k, l);
+  }
+
+  const models = new Map(); // modelKey → working model
+  const modelOf = (name) => {
+    const k = modelKey(name);
+    let m = models.get(k);
+    if (!m) {
+      m = { key: k, names: new Map(), fallbackName: "", storages: new Map(), cells: new Map(), units: 0, ungraded: 0, allGrades: [] };
+      models.set(k, m);
+    }
+    return m;
+  };
+  const cellOf = (m, sk, grade) => {
+    const k = sk + "|" + grade;
+    let c = m.cells.get(k);
+    if (!c) {
+      c = { qty: 0, iMobile: 0, exyon: 0, missing: 0, belowCost: 0, costs: [], noCost: 0 };
+      m.cells.set(k, c);
+    }
+    return c;
+  };
+  const grades = new Set(BASE_GRADES);
+  const totals = { units: 0, priced: 0, belowCost: 0, missing: 0, ungraded: 0, hidden: 0, notSold: snap.notSoldGrade || 0 };
+
+  for (const g of snap.groups) {
+    if (hidden.has(modelKey(g.model))) {
+      totals.hidden += g.qty;
+      continue;
+    }
+    totals.units += g.qty;
+    const m = modelOf(g.model);
+    m.names.set(g.model, (m.names.get(g.model) || 0) + g.qty);
+    m.units += g.qty;
+    const aud = (g.costs || []).map((c) => costInAud(c, fx));
+    const row = priceRowFor(idx, g);
+    const low = row && (row.currency || "AUD") === "AUD" ? aud.filter((a) => a != null && a > row.price).length : 0;
+    if (row) {
+      totals.priced += g.qty - low;
+      totals.belowCost += low;
+    }
+    const sk = storageKey(g.storage);
+    if (!m.storages.has(sk)) m.storages.set(sk, clean(g.storage));
+    if (!g.grade) {
+      // ungraded: no cell (its storage row stays, to price the grades ahead);
+      // Contact us unless an all-grades row prices it
+      if (!row) {
+        totals.ungraded += g.qty;
+        m.ungraded += g.qty;
+      }
+      continue;
+    }
+    if (!row) totals.missing += g.qty;
+    const grade = gradeKey(priceGrade(g.grade)); // "A+ 100% Battery" → "A+"
+    grades.add(grade);
+    const c = cellOf(m, sk, grade);
+    c.qty += g.qty;
+    if (!row) c.missing += g.qty;
+    c.belowCost += low;
+    const l = locs.get(unitKey(g));
+    if (l) {
+      c.iMobile += l.iMobile;
+      c.exyon += l.exyon;
+    }
+    for (const a of aud) {
+      if (a == null) c.noCost += 1;
+      else c.costs.push(a);
+    }
+  }
+
+  // the price rows: own cells, plus every storage they name
+  for (const r of rows) {
+    if (unusedGrade(r.gradeKey) || hidden.has(r.modelKey)) continue;
+    const m = modelOf(r.model);
+    if (!m.fallbackName) m.fallbackName = r.model;
+    if (!r.gradeKey || !r.storageKey) {
+      m.allGrades.push({ _id: r._id, storage: r.storage, grade: r.grade, price: r.price, currency: r.currency || "AUD" });
+      if (r.storageKey && !m.storages.has(r.storageKey)) m.storages.set(r.storageKey, r.storage);
+      continue;
+    }
+    grades.add(r.gradeKey);
+    if (!m.storages.has(r.storageKey)) m.storages.set(r.storageKey, r.storage);
+  }
+
+  const gradeList = [...grades].sort((a, b) => gradeRank(a) - gradeRank(b) || a.localeCompare(b));
+  const out = [];
+  for (const m of models.values()) {
+    const name = m.names.size ? [...m.names].sort((a, b) => b[1] - a[1])[0][0] : m.fallbackName;
+    if (!m.storages.size) m.storages.set("", "");
+    const storageRows = [...m.storages]
+      .sort((a, b) => storageGb(a[0]) - storageGb(b[0]) || a[0].localeCompare(b[0]))
+      .map(([sk, label]) => {
+        const cells = {};
+        for (const grade of gradeList) {
+          const c = m.cells.get(sk + "|" + grade);
+          const own = idx.get([m.key, sk, grade].join("|"));
+          const eff = own ? null : priceRowFor(idx, { model: m.key, storage: sk, grade });
+          if (!c && !own && !eff) continue;
+          cells[grade] = {
+            qty: c ? c.qty : 0,
+            iMobile: c ? c.iMobile : 0,
+            exyon: c ? c.exyon : 0,
+            missing: c ? c.missing : 0,
+            belowCost: c ? c.belowCost : 0,
+            noCost: c ? c.noCost : 0,
+            cost: c && c.costs.length
+              ? { min: round2(Math.min(...c.costs)), max: round2(Math.max(...c.costs)), avg: round2(c.costs.reduce((s, a) => s + a, 0) / c.costs.length) }
+              : null,
+            priceId: own ? own._id : null,
+            price: own ? own.price : null,
+            currency: own ? own.currency || "AUD" : null,
+            inherited: eff ? { price: eff.price, currency: eff.currency || "AUD", storage: eff.storage, grade: eff.grade } : null,
+            updatedAt: own ? own.updatedAt : null,
+            updatedBy: own ? own.updatedBy : null,
+          };
+        }
+        return { storage: label, storageKey: sk, cells };
+      });
+    const all = storageRows.flatMap((s) => Object.values(s.cells));
+    out.push({
+      key: m.key,
+      model: name,
+      category: PRICING_CATEGORY_KEYS[categoryRank(name)],
+      inStock: m.units,
+      missing: all.reduce((n, c) => n + c.missing, 0),
+      belowCost: all.reduce((n, c) => n + c.belowCost, 0),
+      ungraded: m.ungraded,
+      allGrades: m.allGrades,
+      rows: storageRows,
+    });
+  }
+  out.sort((a, b) => categoryRank(a.model) - categoryRank(b.model) || a.model.localeCompare(b.model, "en", { numeric: true, sensitivity: "base" }));
+  return { at: snap.at, exyonOk: snap.exyonOk, totals, grades: gradeList, models: out };
+}
+
 module.exports = {
   CUSTOMERS,
   PRICES,
@@ -575,8 +809,12 @@ module.exports = {
   normalizePhone,
   newToken,
   getSettings,
+  NOT_SOLD_GRADES,
   stockSnapshot,
   pricedStock,
   priceFor,
+  priceRowFor,
+  parsePriceRow,
   feedStock,
+  pricingOverview,
 };

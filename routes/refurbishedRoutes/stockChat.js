@@ -36,7 +36,6 @@ const { requirePermission } = require("../../middleware/auth");
 const SC = require("../../utils/stockChat");
 
 const MANAGE = requirePermission("refurb:stockchat:manage");
-const CURRENCIES = ["AUD", "HKD", "CNY", "USD"];
 const MAX_IMPORT = 3000;
 
 const actor = (req) => (req.user && req.user.username) || null;
@@ -218,29 +217,9 @@ router.get("/customers/:id/log", MANAGE, async (req, res) => {
 
 // ── price list ───────────────────────────────────────────────────────
 // One row = Model + Storage + Grade (blank storage / grade = all of them).
-function priceRow(raw) {
-  const r = raw || {};
-  const model = SC.clean(r.model).slice(0, 120);
-  const storage = SC.clean(r.storage).slice(0, 40);
-  const grade = SC.clean(r.grade).slice(0, 40);
-  const price = r.price === "" || r.price == null ? NaN : Number(String(r.price).replace(/[^0-9.]/g, ""));
-  const cur = String(r.currency || "AUD").trim().toUpperCase();
-  if (!model) return { error: "Model is required" };
-  if (!Number.isFinite(price) || price <= 0) return { error: `${model}: price must be a number above 0` };
-  if (!CURRENCIES.includes(cur)) return { error: `${model}: currency must be one of ${CURRENCIES.join(", ")}` };
-  return {
-    row: {
-      model,
-      storage,
-      grade,
-      price: Math.round(price * 100) / 100,
-      currency: cur,
-      modelKey: SC.modelKey(model),
-      storageKey: storage ? SC.storageKey(storage) : "",
-      gradeKey: grade ? SC.gradeKey(grade) : "",
-    },
-  };
-}
+// Shared with the Pricing page
+// (utils/stockChat parsePriceRow, 2026-12-21).
+const priceRow = (raw) => SC.parsePriceRow(raw);
 
 router.get("/prices", MANAGE, async (req, res) => {
   try {
@@ -535,6 +514,7 @@ router.get("/preview", MANAGE, async (req, res) => {
       hiddenAtExyon: s.hiddenAtExyon,
       unconfirmedAtExyon: s.unconfirmedAtExyon,
       gradedByExyon: s.gradedByExyon, // shown units carrying Exyon's grade (2026-11-27)
+      notSoldGrade: s.notSoldGrade || 0, // grade D units, not offered (2026-12-21)
       hiddenUnits: s.hiddenUnits,
       belowCostUnits: s.belowCostUnits,
       heldUnits: s.heldUnits, // held by open chat orders

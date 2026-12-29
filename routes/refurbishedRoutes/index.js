@@ -38,6 +38,7 @@ router.use("/sales-orders", require("./salesOrders"));
 router.use("/sales-returns", require("./salesReturns"));
 // Customer stock chat: enable list, price list, preview (2026-11-16).
 router.use("/stock-chat", require("./stockChat"));
+router.use("/pricing", require("./pricing"));       // the selling price list vs the stock (2026-12-21)
 // Orders from the WhatsApp chat bot, apart from Sales Orders (2026-11-25).
 router.use("/chat-orders", require("./chatOrders"));
 
