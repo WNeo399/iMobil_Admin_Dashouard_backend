@@ -512,11 +512,17 @@ router.get("/lookup", PICK, async (req, res) => {
 
 router.get("/find", PICK, async (req, res) => {
   try {
-    const up = codeKey(req.query.code);
+    let up = codeKey(req.query.code);
     if (!up) return res.status(400).json({ success: false, message: "Scan or type the order number" });
+    // The system's own order numbers (ISO-10001: an InFlow order made in the
+    // dashboard — the barcode on its pick sheet) are InFlow orders whichever
+    // way the PDA's switch stands (user 2026-12-30): looked up among our own
+    // orders only, Zoho is not asked. ISO10001 is read as ISO-10001.
+    const iso = up.match(/^ISO-*(\d{1,9})$/);
+    if (iso) up = "ISO-" + iso[1];
     // source (2026-12-17): the pick page's Zoho / InFlow switch — InFlow
     // numbers start with SO- too. None given (an older page) = both.
-    const only = req.query.source === "zoho" || req.query.source === "inflow" ? req.query.source : "";
+    const only = iso ? "inflow" : req.query.source === "zoho" || req.query.source === "inflow" ? req.query.source : "";
     const d = await db();
     let zohoError = null;
     const info = {};
