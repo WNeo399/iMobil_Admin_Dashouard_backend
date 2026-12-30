@@ -2,20 +2,29 @@
 // (routes/inflowWebhookRoutes). Read-only listing plus admin payment recording.
 //
 //   GET  /inflow/salesorders            paginated, filterable list
+//   GET  /inflow/salesorders/next-number   the next ISO- order number (New Order)
 //   GET  /inflow/salesorders/:id        one order (line items + payments)
+//   GET  /inflow/salesorders/:id/email  the Email Invoice dialog's starting point
+//   POST /inflow/salesorders/:id/email  email the invoice from its vendor's account
+//   PUT / DELETE /inflow/vendors/:id/email, POST …/email/test   a vendor's email settings
 //   POST /inflow/salesorders/:id/payment   record a payment  (inflow:order:payment)
 //   GET  /inflow/customers              per-customer aggregates
+//   POST /inflow/customers              add a customer       (inflow:order:create)
+//   PUT  /inflow/customers/:name        edit its details     (inflow:order:create)
+//   GET  /inflow/customer-prices        its price-list rates for New Order
 //   GET  /inflow/filters                distinct customers / vendors
 //
 // balance = totalAmount - paidAmount. status is derived:
+//   uninvoiced       → "uninvoiced" (dispatched first, prices later — 2026-12-30)
 //   totalAmount < 0 → "credit"  (a credit note under the customer)
 //   paidAmount <= 0 → "unpaid"; paid < total → "partial"; else "paid".
 
 var express = require("express");
 var router = express.Router();
 const { ObjectId } = require("mongodb");
+const crypto = require("crypto");
 const { connectToDatabase } = require("../../utils/mongodb");
-const { requirePermission } = require("../../middleware/auth");
+const { requirePermission, requireAnyPermission } = require("../../middleware/auth");
 const { hasPermission } = require("../../constants/roles");
 const { hashPassword } = require("../../utils/authToken");
 const {
@@ -27,14 +36,21 @@ const {
   canonicalVendor,
   parseDMY,
   upsertNamed,
+  ensureOrderIndexes,
 } = require("../inflowWebhookRoutes");
 // Live Blackbelt report fetch for the portal's My Devices detail.
 const blackbelt = require("../../utils/blackbelt");
+// Each vendor's own mail account, for emailing invoices.
+const vendorMail = require("../../utils/vendorMail");
+// shelf bins and shelf order for the printed pick sheet (shared with the PDA pick)
+const { binOf, sortByShelf } = require("../../utils/stockLocations");
 
 const VIEW_ORDERS = requirePermission("inflow:order:view");
 const VIEW_CUSTOMERS = requirePermission("inflow:customer:view");
 const PAY = requirePermission("inflow:order:payment");
 const CREATE = requirePermission("inflow:order:create");
+// Emailing an invoice: whoever makes orders or records their payments.
+const EMAIL_INVOICE = requireAnyPermission("inflow:order:create", "inflow:order:payment");
 const PORTAL = requirePermission("inflow:portal:manage");
 const STATEMENT = requirePermission("inflow:statement:view");
 // My Devices — the Devices Customer role (2026-11-09), linked per login to
@@ -103,8 +119,10 @@ function withPdf(o) {
 // parties' invoice details. Those details are not in the webhook, so they
 // are kept on the vendor / customer records (invoiceDetails) and edited
 // from Sales Orders. Free text, trimmed; a blank field is left out.
+// Vendor (2026-12-29, the Vendor page): phone is its Tel; bank / accountName /
+// bsb / acc are the bank details the invoice prints for paying it.
 const PARTY_FIELDS = {
-  vendor: ["address", "email", "phone", "abn"],
+  vendor: ["address", "email", "phone", "mobile", "abn", "bank", "accountName", "bsb", "acc"],
   customer: ["billingAddress", "shippingAddress", "contact", "phone", "paymentTerms"],
 };
 function cleanDetails(src, keys) {
@@ -116,7 +134,7 @@ function cleanDetails(src, keys) {
   return out;
 }
 async function findParty(db, coll, id, name) {
-  const proj = { projection: { name: 1, invoiceDetails: 1 } };
+  const proj = { projection: { name: 1, invoiceDetails: 1, phone: 1, address: 1 } };
   if (id && ObjectId.isValid(String(id))) {
     const d = await db.collection(coll).findOne({ _id: new ObjectId(String(id)) }, proj);
     if (d) return d;
@@ -132,8 +150,118 @@ async function invoiceParties(db, order) {
   ]);
   return {
     vendor: { name: order.vendor || (v && v.name) || "", ...cleanDetails(v && v.invoiceDetails, PARTY_FIELDS.vendor) },
-    customer: { name: order.customerName || (c && c.name) || "", ...cleanDetails(c && c.invoiceDetails, PARTY_FIELDS.customer) },
+    // The customer's own details (Customer page) fill in what its invoice
+    // details leave blank: address → billing address, phone → phone.
+    customer: {
+      name: order.customerName || (c && c.name) || "",
+      ...cleanDetails({ billingAddress: c && c.address, phone: c && c.phone }, PARTY_FIELDS.customer),
+      ...cleanDetails(c && c.invoiceDetails, PARTY_FIELDS.customer),
+    },
   };
+}
+
+// ── Customer details (user ask 2026-12-29) ─────────────────────────
+// Each customer has a name, phone, email, address, remark and a price list:
+// one of the four Zoho Inventory price lists. The stock register mirrors
+// their rates (imb_stock_items price<List>), so New Order fills unit prices
+// from it with no Zoho calls. The name is what links the customer to its
+// orders (customerName, as InFlow sends it), portal logins and dispatch
+// records, so it can only change while nothing uses it.
+const CUSTOMER_PRICE_LISTS = {
+  platinum: { label: "Platinum", field: "pricePlatinum" },
+  vip: { label: "VIP", field: "priceVip" },
+  svip: { label: "SVIP", field: "priceSvip" },
+  wholesale: { label: "Wholesale", field: "priceWholesale" },
+};
+const CUSTOMER_FIELDS = { phone: 60, email: 200, address: 500, remark: 2000 };
+const STOCK_ITEMS = "imb_stock_items";
+// Price Monitoring's "price still to be set" value.
+const PLACEHOLDER_RATE = 9999.99;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+// The details as the Customer page shows them.
+function customerView(doc) {
+  const d = doc || {};
+  const pl = CUSTOMER_PRICE_LISTS[d.priceList] ? d.priceList : null;
+  return {
+    id: d._id || null,
+    phone: d.phone || "",
+    email: d.email || "",
+    address: d.address || "",
+    remark: d.remark || "",
+    priceList: pl,
+    priceListLabel: pl ? CUSTOMER_PRICE_LISTS[pl].label : "",
+    // the vendor New Order starts with for this customer ("" = the default vendor)
+    defaultVendor: d.defaultVendor || "",
+  };
+}
+
+// Body → { set, unset, error } for the fields present in it (a blank one is
+// cleared). The name is handled by the callers.
+function customerFieldsOf(body) {
+  const b = body || {};
+  const set = {};
+  const unset = {};
+  for (const [k, max] of Object.entries(CUSTOMER_FIELDS)) {
+    if (!(k in b)) continue;
+    const v = String(b[k] == null ? "" : b[k]).trim();
+    if (v.length > max) return { error: `${k[0].toUpperCase() + k.slice(1)} is too long (${max} characters at most)` };
+    if (k === "email" && v && !EMAIL_RE.test(v)) return { error: "That email address doesn't look right" };
+    if (v) set[k] = v;
+    else unset[k] = "";
+  }
+  if ("priceList" in b) {
+    const v = String(b.priceList == null ? "" : b.priceList).trim();
+    if (v && !CUSTOMER_PRICE_LISTS[v]) return { error: "Unknown price list" };
+    if (v) set.priceList = v;
+    else unset.priceList = "";
+  }
+  // Default vendor (2026-12-29): the callers check it is a vendor we know.
+  if ("defaultVendor" in b) {
+    const v = customerNameOf(b.defaultVendor);
+    if (v.length > 200) return { error: "That vendor's name is too long" };
+    if (v) set.defaultVendor = v;
+    else unset.defaultVendor = "";
+  }
+  return { set, unset };
+}
+
+function customerNameOf(v) {
+  return String(v == null ? "" : v).replace(/\s+/g, " ").trim();
+}
+
+// A vendor's name as we keep it — from its record, else from an order — or
+// null when there is no such vendor.
+async function knownVendorName(db, name) {
+  const n = customerNameOf(name);
+  if (!n) return null;
+  const doc = await db.collection(VENDORS).findOne({ nameLower: n.toLowerCase() }, { projection: { name: 1 } });
+  if (doc && doc.name) return doc.name;
+  const order = await db
+    .collection(ORDERS)
+    .findOne({ vendor: { $regex: "^" + escapeRegex(n) + "$", $options: "i" } }, { projection: { vendor: 1 } });
+  return order ? order.vendor : null;
+}
+
+// A customer's default vendor must be one of the vendors: f.set gets the
+// name as kept; an unknown one → the message to refuse with.
+async function checkDefaultVendor(db, f) {
+  if (!f.set.defaultVendor) return null;
+  const known = await knownVendorName(db, f.set.defaultVendor);
+  if (!known) return `"${f.set.defaultVendor}" is not one of the vendors`;
+  f.set.defaultVendor = known;
+  return null;
+}
+
+// What uses a customer's name: orders, portal logins, dispatch records.
+async function customerLinks(db, doc) {
+  const exact = { $regex: "^" + escapeRegex(doc.name) + "$", $options: "i" };
+  const [orders, logins, dispatches] = await Promise.all([
+    db.collection(ORDERS).countDocuments({ $or: [{ customerId: doc._id }, { customerName: exact }] }),
+    db.collection(USERS).countDocuments({ ...INFLOW_LOGIN, inflowCustomerName: exact }),
+    db.collection(DISPATCH_UPLOADS).countDocuments({ $or: [{ customerId: doc._id }, { customerName: exact }] }),
+  ]);
+  return { orders, logins, dispatches };
 }
 
 // Derived balance + status, added via aggregation so we can also filter on them.
@@ -143,6 +271,8 @@ const DERIVED = {
   status: {
     $switch: {
       branches: [
+        // no invoice yet: dispatched first, the prices come later (2026-12-30)
+        { case: { $eq: ["$uninvoiced", true] }, then: "uninvoiced" },
         { case: { $lt: [{ $ifNull: ["$totalAmount", 0] }, 0] }, then: "credit" },
         { case: { $lte: [{ $ifNull: ["$paidAmount", 0] }, 0] }, then: "unpaid" },
         { case: { $lt: [{ $ifNull: ["$paidAmount", 0] }, "$totalAmount"] }, then: "partial" },
@@ -166,6 +296,8 @@ function dispatchStatusOf(rec, ordered, dispatched) {
 }
 const CLOSED_MSG = "This dispatch is closed — reopen it to dispatch more";
 
+const RECORD_CHANGED_MSG = "This dispatch record changed meanwhile (a pick or an order edit) — reopen it and try again";
+
 async function attachDispatchState(db, orders) {
   const list = (orders || []).filter(Boolean);
   if (!list.length) return orders;
@@ -175,7 +307,7 @@ async function attachDispatchState(db, orders) {
     .collection(DISPATCH_UPLOADS)
     .find(
       { linkedOrderId: { $in: ids } },
-      { projection: { linkedOrderId: 1, invoiceNumber: 1, lineItems: 1, closed: 1 } },
+      { projection: { linkedOrderId: 1, invoiceNumber: 1, lineItems: 1, closed: 1, fromOrder: 1 } },
     )
     .toArray();
   const byOrder = new Map();
@@ -192,6 +324,7 @@ async function attachDispatchState(db, orders) {
       dispatchOrderedQty: ordered,
       dispatchDispatchedQty: dispatched,
       dispatchStatus: dispatchStatusOf(r, ordered, dispatched),
+      dispatchFromOrder: !!r.fromOrder,
     });
   }
   for (const o of list) {
@@ -204,6 +337,19 @@ async function attachDispatchState(db, orders) {
     // product each get their share.
     const rec = recByOrder.get(String(o._id));
     if (rec && Array.isArray(o.lineItems) && o.lineItems.length) {
+      // lines that pair one to one with the record's (always so for a record
+      // made from its order): each line's own count, no pooling
+      const pairs = pairLines(o, rec);
+      if (pairs) {
+        o.lineItems.forEach((li, i) => {
+          if (!li) return;
+          const r = rec.lineItems[pairs.get(i)];
+          const take = r ? num(r.dispatchedQty) : 0;
+          li.dispatchedQty = take;
+          li.dispatchStatus = dispatchStatusOf(rec, num(li.quantity), take);
+        });
+        continue;
+      }
       const pool = new Map();
       for (const li of rec.lineItems || []) {
         if (!li) continue;
@@ -226,11 +372,276 @@ async function attachDispatchState(db, orders) {
   return orders;
 }
 
-function statusOf(total, paid) {
+function statusOf(total, paid, uninvoiced) {
+  if (uninvoiced === true) return "uninvoiced";
   if (total < 0) return "credit";
   if (paid <= 0) return "unpaid";
   if (paid < total) return "partial";
   return "paid";
+}
+const NOT_INVOICED_MSG = "This order has no invoice yet — fill in its prices and mark it as invoiced first";
+
+// ── Dispatch from a sales order (2026-12-30) ────────────────────────
+// Every dispatch record comes from a sales order (fromOrder: true) and its
+// lines follow the order's, line by line (lineId on both). A line taken off
+// the order stays in its place in the record as { removed: true, quantity:
+// 0 } — positions never move, so the batches (lines[].lineIndex), an open
+// dispatch dialog and a PDA pick keep pointing at the right line.
+const PICKS = "imb_pick_records";
+const PICK_RESUME_MS = 7 * 24 * 3600 * 1000; // as long as the PDA carries a pick on
+const newLineId = () => crypto.randomBytes(6).toString("hex");
+const liveLines = (items) => (Array.isArray(items) ? items : []).filter((li) => li && !li.removed);
+const actorOf = (req) => (req.user && (req.user.username || req.user.email)) || null;
+
+// The order's lines against its record's: Map(order line index → record
+// line index) when every line pairs with exactly one live record line —
+// by lineId, else the same barcode + quantity (+ description first). null
+// when they do not pair (a record that was made separately from the order).
+function pairLines(order, rec) {
+  const ol = Array.isArray(order && order.lineItems) ? order.lineItems : [];
+  const rl = Array.isArray(rec && rec.lineItems) ? rec.lineItems : [];
+  const pairs = new Map();
+  const used = new Set();
+  const recById = new Map();
+  rl.forEach((li, j) => { if (li && !li.removed && li.lineId && !recById.has(li.lineId)) recById.set(li.lineId, j); });
+  const rest = [];
+  ol.forEach((li, i) => {
+    if (!li) return;
+    const j = li.lineId ? recById.get(li.lineId) : undefined;
+    if (j !== undefined && !used.has(j)) { pairs.set(i, j); used.add(j); } else rest.push(i);
+  });
+  const free = rl.map((li, j) => j).filter((j) => rl[j] && !rl[j].removed && !used.has(j));
+  if (rest.length !== free.length) return null;
+  const text = (v) => String(v == null ? "" : v).trim().toLowerCase();
+  const full = (li) => [text(li.sku), num(li.quantity), text(li.description)].join("|");
+  // without a barcode only the description says what the line is
+  const loose = (li) => (text(li.sku) ? [text(li.sku), num(li.quantity)].join("|") : null);
+  for (const key of [full, loose]) {
+    for (const i of rest) {
+      if (pairs.has(i)) continue;
+      const k = key(ol[i]);
+      if (k == null) continue;
+      const j = free.find((x) => !used.has(x) && key(rl[x]) === k);
+      if (j !== undefined) { pairs.set(i, j); used.add(j); }
+    }
+  }
+  return pairs.size === ol.filter(Boolean).length ? pairs : null;
+}
+
+// Why an order's lines can't be changed here ("" = they can).
+function lineEditBlock(order, rec) {
+  if (!order) return "Not found";
+  if (order.source !== "upload") return "This order came from InFlow — its lines are changed there";
+  if (num(order.totalAmount) < 0 || order.isCreditNote) return "A credit note's lines can't be changed here";
+  if (num(order.paidAmount) > 0 || (order.payments || []).length) {
+    return "Only an order without a payment can be changed — this one has a payment";
+  }
+  if (rec && !pairLines(order, rec)) {
+    return "This order's dispatch record was made separately — its lines can't be changed here";
+  }
+  return "";
+}
+
+// A PDA pick of the order that is not submitted yet (picking or on hold).
+function openPickOf(db, orderId) {
+  return db.collection(PICKS).findOne(
+    { source: "inflow", orderId: String(orderId), status: "picking", startedAt: { $gte: new Date(Date.now() - PICK_RESUME_MS) } },
+    { projection: { picker: 1, startedAt: 1 } },
+  );
+}
+
+// Lines typed with a barcode only: our SKU from the SKU Mapping list.
+async function stampMappedSkus(db, lineItems) {
+  const barcodes = [...new Set(lineItems.filter((li) => !li.imbSku).map((li) => li.sku).filter(Boolean))];
+  if (!barcodes.length) return 0;
+  const maps = await db
+    .collection(SKU_MAP)
+    .find({ barcode: { $in: barcodes }, sku: { $nin: ["", null] } })
+    .toArray();
+  const skuByBarcode = new Map(maps.map((m) => [m.barcode, m.sku]));
+  let mapped = 0;
+  for (const li of lineItems) {
+    if (!li.imbSku && skuByBarcode.has(li.sku)) {
+      li.imbSku = skuByBarcode.get(li.sku);
+      mapped++;
+    }
+  }
+  return mapped;
+}
+
+// Every dispatch line that carries a barcode also feeds the global SKU
+// Mapping list. Lines WITH a SKU upsert a matched mapping (the last one
+// wins); lines WITHOUT one create a PENDING entry only if the barcode is
+// new — an existing matched mapping is never downgraded. Existing sales
+// orders are NEVER retro-applied.
+async function feedSkuMap(db, lineItems, by, now) {
+  const mapByBarcode = new Map();
+  for (const li of lineItems) {
+    if (li.sku) mapByBarcode.set(li.sku, { sku: li.imbSku, description: li.description });
+  }
+  const matched = [...mapByBarcode].filter(([, m]) => m.sku);
+  const pendingRows = [...mapByBarcode].filter(([, m]) => !m.sku);
+  let mappingsSaved = 0;
+  let pendingSaved = 0;
+  if (matched.length) {
+    await db.collection(SKU_MAP).bulkWrite(
+      matched.map(([barcode, m]) => ({
+        updateOne: {
+          filter: { barcode },
+          update: {
+            $set: { sku: m.sku, description: m.description, updatedAt: now, updatedBy: by },
+            $setOnInsert: { barcode, createdAt: now },
+          },
+          upsert: true,
+        },
+      })),
+      { ordered: false },
+    );
+    mappingsSaved = matched.length;
+    // Other dispatch records with the same barcodes pick the SKUs up too.
+    await applySkuMappingsToUploads(db, matched.map(([barcode, m]) => ({ barcode, sku: m.sku })));
+  }
+  if (pendingRows.length) {
+    const pr = await db.collection(SKU_MAP).bulkWrite(
+      pendingRows.map(([barcode, m]) => ({
+        updateOne: {
+          filter: { barcode },
+          update: {
+            $setOnInsert: {
+              barcode,
+              sku: "",
+              description: m.description,
+              createdAt: now,
+              updatedAt: now,
+              updatedBy: by,
+            },
+          },
+          upsert: true,
+        },
+      })),
+      { ordered: false },
+    );
+    pendingSaved = pr.upsertedCount || 0;
+  }
+  return { mappingsSaved, pendingSaved };
+}
+
+// The dispatch record of an order, made from the order's own lines (the
+// same line shape: sku = the barcode, imbSku = our SKU). One per order.
+// → { id, lines, unmappedLines } or { error, status }.
+async function createDispatchForOrder(db, order, by, opts = {}) {
+  const had = await db.collection(DISPATCH_UPLOADS).findOne({ linkedOrderId: order._id }, { projection: { _id: 1 } });
+  if (had) return { error: "This order already has a dispatch record", status: 409, id: had._id };
+  const lineItems = [];
+  for (const li of order.lineItems || []) {
+    if (!li) continue;
+    const sku = String(li.sku || "").trim();
+    const imbSku = String(li.imbSku || "").trim();
+    const description = String(li.description || "").trim();
+    const quantity = num(li.quantity);
+    if ((!sku && !imbSku && !description) || quantity <= 0) continue;
+    const line = { sku, imbSku, description, quantity };
+    if (li.lineId) line.lineId = li.lineId;
+    lineItems.push(line);
+  }
+  if (!lineItems.length) return { error: "This order has no line to dispatch", status: 400 };
+  const now = new Date();
+  const doc = {
+    invoiceNumber: order.invoiceNumber || "",
+    source: "upload",
+    fromOrder: true,
+    lineItems,
+    linkedOrderId: order._id,
+    linkedInvoiceNumber: order.invoiceNumber || null,
+    linkedCustomNumber: order.customNumber || null,
+    linkedAt: now,
+    linkedBy: by,
+    customerId: order.customerId || null,
+    customerName: order.customerName || null,
+    faultyCodePrefix: String(opts.faultyCodePrefix || "").trim() || null,
+    createdAt: now,
+    createdBy: by,
+    updatedAt: now,
+  };
+  let r;
+  try {
+    r = await db.collection(DISPATCH_UPLOADS).insertOne(doc);
+  } catch (e) {
+    // the one-record-per-order index: someone made it at the same moment
+    if (e && e.code === 11000) return { error: "This order already has a dispatch record", status: 409 };
+    throw e;
+  }
+  const fed = await feedSkuMap(db, lineItems, by, now);
+  return { id: r.insertedId, lines: lineItems.length, unmappedLines: lineItems.filter((li) => !li.imbSku).length, ...fed };
+}
+
+// The record's lines brought in step with the order's, by lineId: barcode,
+// SKU, description and quantity follow; a new order line is added at the
+// end; a line gone from the order stays in place as removed. A quantity
+// never goes under what is dispatched. Running it again changes nothing.
+async function syncDispatchLines(db, orderId, by) {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const [order, rec] = await Promise.all([
+      db.collection(ORDERS).findOne({ _id: orderId }, { projection: { lineItems: 1, invoiceNumber: 1 } }),
+      db.collection(DISPATCH_UPLOADS).findOne({ linkedOrderId: orderId }),
+    ]);
+    if (!order || !rec) return null;
+    const now = new Date();
+    const items = (rec.lineItems || []).map((li) => (li ? { ...li } : li));
+    const idxById = new Map();
+    items.forEach((li, j) => { if (li && li.lineId && !idxById.has(li.lineId)) idxById.set(li.lineId, j); });
+    const kept = new Set();
+    let added = 0;
+    let changed = 0;
+    let removed = 0;
+    for (const ol of order.lineItems || []) {
+      if (!ol || !ol.lineId) continue;
+      const want = {
+        sku: String(ol.sku || "").trim(),
+        imbSku: String(ol.imbSku || "").trim(),
+        description: String(ol.description || "").trim(),
+        quantity: num(ol.quantity),
+      };
+      const j = idxById.get(ol.lineId);
+      if (j === undefined) {
+        items.push({ lineId: ol.lineId, ...want });
+        added++;
+        continue;
+      }
+      kept.add(j);
+      const li = items[j];
+      const quantity = Math.max(want.quantity, num(li.dispatchedQty));
+      // a SKU mapped in the dispatch dialog stays when the order line has none
+      const imbSku = want.imbSku || String(li.imbSku || "");
+      if (li.removed || String(li.sku || "") !== want.sku || String(li.imbSku || "") !== imbSku ||
+          String(li.description || "") !== want.description || num(li.quantity) !== quantity) {
+        Object.assign(li, { sku: want.sku, imbSku, description: want.description, quantity });
+        delete li.removed;
+        delete li.removedAt;
+        delete li.removedBy;
+        changed++;
+      }
+    }
+    items.forEach((li, j) => {
+      // only lines that were paired with the order (they carry a lineId)
+      if (!li || kept.has(j) || !li.lineId || li.removed) return;
+      if (j >= (rec.lineItems || []).length) return; // added just now
+      if (num(li.dispatchedQty) > 0) {
+        // never reached through the route (it refuses); keep what left the shelf
+        if (num(li.quantity) !== num(li.dispatchedQty)) { li.quantity = num(li.dispatchedQty); changed++; }
+        return;
+      }
+      Object.assign(li, { quantity: 0, removed: true, removedAt: now, removedBy: by || null });
+      removed++;
+    });
+    if (!added && !changed && !removed) return { changed: false };
+    const r = await db.collection(DISPATCH_UPLOADS).updateOne(
+      { _id: rec._id, updatedAt: rec.updatedAt == null ? null : rec.updatedAt },
+      { $set: { lineItems: items, updatedAt: now } },
+    );
+    if (r.matchedCount) return { changed: true, added, updated: changed, removed };
+  }
+  return { error: "The dispatch record is busy — open the order again" };
 }
 
 // ── GET /inflow/salesorders ─────────────────────────────────────────
@@ -249,7 +660,7 @@ router.get("/salesorders", VIEW_ORDERS, async (req, res) => {
     const search = String(req.query.search || "").trim();
     if (search) {
       const rx = new RegExp(escapeRegex(search), "i");
-      match.$or = [{ invoiceNumber: rx }, { customerName: rx }, { vendor: rx }];
+      match.$or = [{ invoiceNumber: rx }, { customNumber: rx }, { customerName: rx }, { vendor: rx }];
     }
     if (req.query.dateFrom || req.query.dateTo) {
       match.invoiceDate = {};
@@ -261,7 +672,7 @@ router.get("/salesorders", VIEW_ORDERS, async (req, res) => {
       }
     }
 
-    const statusFilter = ["unpaid", "partial", "paid", "credit"].includes(req.query.status)
+    const statusFilter = ["uninvoiced", "unpaid", "partial", "paid", "credit"].includes(req.query.status)
       ? req.query.status
       : null;
     const sortField = ["invoiceDate", "totalAmount", "paidAmount", "balance", "customerName", "invoiceNumber"].includes(req.query.sort)
@@ -281,7 +692,7 @@ router.get("/salesorders", VIEW_ORDERS, async (req, res) => {
             rows: [
               { $skip: (page - 1) * pageSize },
               { $limit: pageSize },
-              { $project: { lineItems: 0, payments: 0 } },
+              { $project: { lineItems: 0, payments: 0, emailLog: 0 } },
             ],
             total: [{ $count: "n" }],
           },
@@ -304,6 +715,135 @@ router.get("/salesorders", VIEW_ORDERS, async (req, res) => {
   }
 });
 
+// ── Order numbers (user ask 2026-12-29) ─────────────────────────────
+// An order made in the dashboard is numbered ISO-<number> (ISO-10001 first).
+// The number is the system's (user 2026-12-30): it is never typed and never
+// changed — it is what the warehouse scans on the pick sheet. The user's own
+// number (a customer's PO, an old list's title) goes in the optional
+// customNumber, which can be set or changed at any time and need not be
+// unique. The next number is the highest ISO- number in use + 1. New Order shows
+// the next one when it opens (a look: nothing is taken); it is taken when
+// the order is saved, through the counter, so two people saving at once get
+// different numbers and a cancelled dialog leaves no gap. The counter only
+// counts for a minute — after that the orders themselves say what is next.
+const COUNTERS = "inflow_counters";
+const ORDER_NO_PREFIX = "ISO-";
+const ORDER_NO_BASE = 10000;
+const ORDER_NO_HOLD_MS = 60 * 1000;
+
+// The order that already carries this number — letter case aside, so
+// "bs-1" and "BS-1" count as the same number. null = the number is free.
+async function orderWithNumber(db, invoiceNumber, exceptId) {
+  const q = { invoiceNumber: { $regex: "^" + escapeRegex(invoiceNumber) + "$", $options: "i" } };
+  if (exceptId) q._id = { $ne: exceptId };
+  return db.collection(ORDERS).findOne(q, { projection: { invoiceNumber: 1 } });
+}
+
+// The highest ISO-<number> an order carries (the base when there is none).
+async function highestOrderNo(db) {
+  const rows = await db
+    .collection(ORDERS)
+    .find({ invoiceNumber: { $regex: "^ISO-[0-9]{1,9}$", $options: "i" } }, { projection: { invoiceNumber: 1 } })
+    .toArray();
+  let max = ORDER_NO_BASE;
+  for (const r of rows) {
+    const n = Number(String(r.invoiceNumber).slice(ORDER_NO_PREFIX.length));
+    if (Number.isFinite(n) && n > max) max = n;
+  }
+  return max;
+}
+
+// The number the next order would get — a look only.
+async function peekOrderNo(db) {
+  const [highest, c] = await Promise.all([
+    highestOrderNo(db),
+    db.collection(COUNTERS).findOne({ _id: "salesOrder" }),
+  ]);
+  const held = c && c.at && Date.now() - new Date(c.at).getTime() < ORDER_NO_HOLD_MS ? Number(c.last) || 0 : 0;
+  return ORDER_NO_PREFIX + (Math.max(highest, held) + 1);
+}
+
+// Take the next number: one atomic step on the counter, so each caller gets
+// its own.
+async function takeOrderNo(db) {
+  const col = db.collection(COUNTERS);
+  for (let i = 0; i < 25; i++) {
+    const highest = await highestOrderNo(db);
+    const now = new Date();
+    let doc;
+    try {
+      const r = await col.findOneAndUpdate(
+        { _id: "salesOrder" },
+        [
+          {
+            $set: {
+              last: {
+                $add: [
+                  {
+                    $max: [
+                      highest,
+                      { $cond: [{ $gt: ["$at", new Date(now.getTime() - ORDER_NO_HOLD_MS)] }, { $ifNull: ["$last", 0] }, 0] },
+                    ],
+                  },
+                  1,
+                ],
+              },
+              at: now,
+            },
+          },
+        ],
+        { upsert: true, returnDocument: "after" },
+      );
+      doc = r ? r.value || r : null;
+    } catch (e) {
+      if (e && e.code === 11000) continue; // two first-ever saves at once
+      throw e;
+    }
+    if (!doc || !Number.isFinite(Number(doc.last))) break;
+    const invoiceNumber = ORDER_NO_PREFIX + doc.last;
+    const used = await db.collection(ORDERS).findOne({ invoiceNumber }, { projection: { _id: 1 } });
+    if (!used) return invoiceNumber;
+  }
+  throw new Error("Could not take an order number");
+}
+
+// Where a new order's number comes from — replaced in tests, so a test takes
+// no real number (router.__setOrderNumbers).
+let takeNumber = takeOrderNo;
+
+// A system number: ISO-<digits>. Never typed, never changed.
+const isSystemOrderNo = (v) => /^ISO-[0-9]{1,9}$/i.test(String(v == null ? "" : v).trim());
+
+// The user's own number for an order: one line, 60 characters at most.
+const cleanCustomNo = (v) => String(v == null ? "" : v).replace(/\s+/g, " ").trim().slice(0, 60);
+
+// Other orders carrying the same custom number (letter case aside) — told to
+// the user as a warning; it is allowed.
+async function ordersWithCustomNo(db, customNumber, exceptId) {
+  if (!customNumber) return [];
+  const rows = await db
+    .collection(ORDERS)
+    .find(
+      { customNumber: { $regex: "^" + escapeRegex(customNumber) + "$", $options: "i" }, ...(exceptId ? { _id: { $ne: exceptId } } : {}) },
+      { projection: { invoiceNumber: 1 } },
+    )
+    .limit(5)
+    .toArray();
+  return rows.map((r) => r.invoiceNumber);
+}
+
+// GET /inflow/salesorders/next-number → { number: "ISO-10001" }
+router.get("/salesorders/next-number", CREATE, async (req, res) => {
+  try {
+    const db = await connectToDatabase();
+    await ensureOrderIndexes(db);
+    return res.json({ success: true, number: await peekOrderNo(db), prefix: ORDER_NO_PREFIX });
+  } catch (e) {
+    console.error("InFlow next order number error:", e);
+    return res.status(500).json({ success: false, message: "Failed to get the next order number" });
+  }
+});
+
 // ── POST /inflow/salesorders — create an order from an uploaded list ─
 // The dashboard-side twin of the ingestion webhook: the user types the
 // order number, picks the supplier + customer, and uploads the item list
@@ -311,16 +851,21 @@ router.get("/salesorders", VIEW_ORDERS, async (req, res) => {
 // as a webhook ingest — customer/vendor upserted, SKU mappings stamped so
 // a mapped order arrives dispatch-ready — but a duplicate order number is
 // refused instead of refreshed: this is manual entry, and silently
-// overwriting a real order would hide a typo.
+// overwriting a real order would hide a typo. With no number typed — or
+// The order always gets the next ISO- number (2026-12-30); the user's own
+// number is the optional customNumber.
 router.post("/salesorders", CREATE, async (req, res) => {
   try {
     const p = req.body || {};
-    const invoiceNumber = String(p.invoiceNumber || "").trim();
+    // Always the next ISO- number (2026-12-30) — a typed number is not taken.
+    // A page opened before the change may still send one: it is kept as the
+    // order's custom number, not thrown away.
+    const autoNumber = true;
+    let invoiceNumber = "";
+    const typedNo = p.autoNumber === false ? String(p.invoiceNumber || "").trim() : "";
+    const customNumber = cleanCustomNo(String(p.customNumber == null ? "" : p.customNumber).trim() ? p.customNumber : typedNo);
     const customerName = String(p.customerName || "").trim();
     const vendorName = canonicalVendor(p.vendor);
-    if (!invoiceNumber) {
-      return res.status(400).json({ success: false, message: "Order number is required" });
-    }
     if (!vendorName) {
       return res.status(400).json({ success: false, message: "Supplier is required" });
     }
@@ -340,6 +885,8 @@ router.post("/salesorders", CREATE, async (req, res) => {
       const unitPrice = round2(li.unitPrice);
       if ((!sku && !description && !imbSku) || quantity <= 0) continue;
       const line = {
+        // its own id: the dispatch record's line carries the same one (2026-12-30)
+        lineId: newLineId(),
         sku,
         description,
         quantity,
@@ -358,41 +905,24 @@ router.post("/salesorders", CREATE, async (req, res) => {
     }
 
     const db = await connectToDatabase();
-    const dup = await db
-      .collection(ORDERS)
-      .findOne({ invoiceNumber }, { projection: { _id: 1 } });
-    if (dup) {
-      return res
-        .status(409)
-        .json({ success: false, message: `Order ${invoiceNumber} already exists` });
-    }
-
+    await ensureOrderIndexes(db);
     const now = new Date();
     const customerId = await upsertNamed(db, CUSTOMERS, customerName, now);
     const vendorId = await upsertNamed(db, VENDORS, vendorName, now);
 
-    const barcodes = [...new Set(lineItems.filter((li) => !li.imbSku).map((li) => li.sku).filter(Boolean))];
-    let mapped = 0;
-    if (barcodes.length) {
-      const maps = await db
-        .collection(SKU_MAP)
-        .find({ barcode: { $in: barcodes }, sku: { $nin: ["", null] } })
-        .toArray();
-      const skuByBarcode = new Map(maps.map((m) => [m.barcode, m.sku]));
-      for (const li of lineItems) {
-        if (!li.imbSku && skuByBarcode.has(li.sku)) {
-          li.imbSku = skuByBarcode.get(li.sku);
-          mapped++;
-        }
-      }
-    }
+    const mapped = await stampMappedSkus(db, lineItems);
 
     const subtotal = round2(lineItems.reduce((s, li) => s + li.subTotal, 0));
     const tax = round2(p.tax);
     const totalAmount = round2(subtotal + tax);
+    // "No invoice yet" (2026-12-30): dispatched first, the prices come later
+    const uninvoiced = p.uninvoiced === true && totalAmount >= 0;
     const dateRaw = p.invoiceDate != null && String(p.invoiceDate).trim() ? String(p.invoiceDate).trim() : null;
+    // taken last, so an order that is refused above uses no number
+    invoiceNumber = await takeNumber(db);
     const doc = {
       invoiceNumber,
+      ...(customNumber ? { customNumber } : {}),
       vendor: vendorName,
       vendorId,
       customerName,
@@ -408,19 +938,55 @@ router.post("/salesorders", CREATE, async (req, res) => {
       paidAmount: 0,
       payments: [],
       source: "upload",
+      ...(uninvoiced ? { uninvoiced: true } : {}),
       createdBy: (req.user && (req.user.username || req.user.email)) || null,
       createdAt: now,
       updatedAt: now,
     };
-    const r = await db.collection(ORDERS).insertOne(doc);
+    // The save itself can still meet a number someone took in the same
+    // moment (the unique index refuses it): it moves on to the next one.
+    let r = null;
+    for (let attempt = 0; !r; attempt++) {
+      try {
+        r = await db.collection(ORDERS).insertOne(doc);
+      } catch (e) {
+        if (!e || e.code !== 11000) throw e;
+        if (attempt >= 5) {
+          return res
+            .status(409)
+            .json({ success: false, message: `Order ${doc.invoiceNumber} already exists` });
+        }
+        delete doc._id;
+        doc.invoiceNumber = invoiceNumber = await takeNumber(db);
+      }
+    }
+    // Its dispatch record (2026-12-30): every dispatch comes from an order.
+    // The order stands whatever happens here — Sales Orders still offers
+    // "Create" in the Dispatch column when this did not work.
+    let dispatch = null;
+    if (totalAmount >= 0) {
+      try {
+        dispatch = await createDispatchForOrder(db, { ...doc, _id: r.insertedId }, doc.createdBy);
+      } catch (e) {
+        console.error("InFlow order dispatch record error:", e);
+        dispatch = { error: "The dispatch record could not be made" };
+      }
+    }
     return res.json({
       success: true,
       id: r.insertedId,
       invoiceNumber,
+      autoNumber,
+      customNumber,
+      // other orders with the same custom number — allowed, but worth a look
+      sameCustomNumber: await ordersWithCustomNo(db, customNumber, r.insertedId),
       lines: lineItems.length,
       mapped,
       subtotal,
       totalAmount,
+      uninvoiced,
+      dispatchId: (dispatch && !dispatch.error && dispatch.id) || null,
+      dispatchError: (dispatch && dispatch.error) || null,
     });
   } catch (e) {
     console.error("InFlow create order error:", e);
@@ -441,6 +1007,17 @@ router.get("/salesorders/:id", VIEW_ORDERS, async (req, res) => {
       .toArray();
     if (!order) return res.status(404).json({ success: false, message: "Not found" });
     await attachDispatchState(db, [order]);
+    // Edit order (2026-12-30): whether its lines can be changed here, and
+    // each line's key for the edit (PUT …/lines)
+    const rec = order.dispatchLinked
+      ? await db.collection(DISPATCH_UPLOADS).findOne({ linkedOrderId: order._id }, { projection: { lineItems: 1 } })
+      : null;
+    const block = lineEditBlock(order, rec);
+    order.linesEditable = !block;
+    if (block) order.linesLockReason = block;
+    // an ISO- number is the system's: it is never changed (2026-12-30)
+    order.numberLocked = isSystemOrderNo(order.invoiceNumber);
+    (order.lineItems || []).forEach((li, i) => { if (li) li.lineKey = li.lineId || "i" + i; });
     // no InFlow PDF: what the generated invoice shows for the two parties
     if (!order.invoiceUrl) order.invoiceParties = await invoiceParties(db, order);
     return res.json({ success: true, order: withPdf(order) });
@@ -468,17 +1045,22 @@ router.put("/salesorders/:id/invoice-details", CREATE, async (req, res) => {
     if (!order) return res.status(404).json({ success: false, message: "Not found" });
     const b = req.body || {};
     const now = new Date();
-    const save = async (coll, id, name, details) => {
+    // Only the fields the dialog sent are set or cleared; what it does not
+    // know (a vendor's mobile and bank details, from the Vendor page) stays.
+    const save = async (coll, id, name, sent, keys) => {
       if (!name && !id) return;
       const found = await findParty(db, coll, id, name);
+      const details = { ...((found && found.invoiceDetails) || {}) };
+      for (const k of keys) if (k in sent) delete details[k];
+      Object.assign(details, cleanDetails(sent, keys.filter((k) => k in sent)));
       if (found) {
         await db.collection(coll).updateOne({ _id: found._id }, { $set: { invoiceDetails: details, invoiceDetailsAt: now } });
       } else if (name) {
         await db.collection(coll).insertOne({ name, nameLower: String(name).toLowerCase(), createdAt: now, updatedAt: now, invoiceDetails: details, invoiceDetailsAt: now });
       }
     };
-    if (b.vendor) await save(VENDORS, order.vendorId, order.vendor, cleanDetails(b.vendor, PARTY_FIELDS.vendor));
-    if (b.customer) await save(CUSTOMERS, order.customerId, order.customerName, cleanDetails(b.customer, PARTY_FIELDS.customer));
+    if (b.vendor) await save(VENDORS, order.vendorId, order.vendor, b.vendor, PARTY_FIELDS.vendor);
+    if (b.customer) await save(CUSTOMERS, order.customerId, order.customerName, b.customer, PARTY_FIELDS.customer);
     return res.json({ success: true, invoiceParties: await invoiceParties(db, order) });
   } catch (e) {
     console.error("InFlow invoice details error:", e);
@@ -508,23 +1090,52 @@ router.put("/salesorders/:id/invoice-number", CREATE, async (req, res) => {
     const _id = new ObjectId(req.params.id);
     const order = await col.findOne({ _id }, { projection: { invoiceNumber: 1 } });
     if (!order) return res.status(404).json({ success: false, message: "Not found" });
+    // an ISO- number is the system's (2026-12-30): never changed, never typed
+    if (isSystemOrderNo(order.invoiceNumber)) {
+      return res.status(400).json({
+        success: false,
+        message: `${order.invoiceNumber} is the order's system number — it can't be changed. Use the custom number for your own number.`,
+      });
+    }
     if (order.invoiceNumber === invoiceNumber) {
       return res.json({ success: true, invoiceNumber, changed: false });
     }
+    if (isSystemOrderNo(invoiceNumber)) {
+      return res.status(400).json({ success: false, message: "ISO- numbers are given by the system — they can't be typed" });
+    }
 
     // Same uniqueness rule as create — invoiceNumber identifies the order.
-    const dup = await col.findOne({ invoiceNumber, _id: { $ne: _id } }, { projection: { _id: 1 } });
+    await ensureOrderIndexes(db);
+    const dup = await orderWithNumber(db, invoiceNumber, _id);
     if (dup) {
-      return res.status(409).json({ success: false, message: `Order ${invoiceNumber} already exists` });
+      return res.status(409).json({ success: false, message: `Order ${dup.invoiceNumber} already exists` });
     }
 
     const now = new Date();
-    await col.updateOne({ _id }, { $set: { invoiceNumber, updatedAt: now } });
+    try {
+      await col.updateOne({ _id }, { $set: { invoiceNumber, updatedAt: now } });
+    } catch (e) {
+      // another order got this number in the same moment
+      if (e && e.code === 11000) {
+        return res.status(409).json({ success: false, message: `Order ${invoiceNumber} already exists` });
+      }
+      throw e;
+    }
 
     // Display-string copies. Each is best-effort by id, so a miss is a no-op.
     await db
       .collection(DISPATCH_UPLOADS)
       .updateMany({ linkedOrderId: _id }, { $set: { linkedInvoiceNumber: invoiceNumber } });
+    // A record made from this order still carrying its old number as the
+    // title takes the new one (a title renamed by hand is left alone).
+    if (order.invoiceNumber) {
+      await db
+        .collection(DISPATCH_UPLOADS)
+        .updateMany(
+          { linkedOrderId: _id, fromOrder: true, invoiceNumber: order.invoiceNumber },
+          { $set: { invoiceNumber, updatedAt: now } },
+        );
+    }
     // If this order is a credit note: payment rows on the invoices it paid.
     await col.updateMany(
       { "payments.creditNoteId": _id },
@@ -547,6 +1158,56 @@ router.put("/salesorders/:id/invoice-number", CREATE, async (req, res) => {
   } catch (e) {
     console.error("InFlow rename invoice error:", e);
     return res.status(500).json({ success: false, message: "Failed to update the invoice number" });
+  }
+});
+
+// ── PUT /inflow/salesorders/:id/custom-number ───────────────────────
+// The user's own number for an order (2026-12-30): optional, changed at any
+// time, on any order (paid, from InFlow, a credit note). Body:
+// { customNumber } — empty clears it. Not unique: other orders with the same
+// one are named in the answer. Its dispatch record carries a copy, so Order
+// Dispatch shows and finds it. Neither document's updatedAt moves — an open
+// edit or dispatch dialog is not made stale by a label.
+router.put("/salesorders/:id/custom-number", CREATE, async (req, res) => {
+  try {
+    if (!ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ success: false, message: "Bad id" });
+    }
+    const raw = (req.body || {}).customNumber;
+    if (raw != null && typeof raw !== "string" && typeof raw !== "number") {
+      return res.status(400).json({ success: false, message: "Bad custom number" });
+    }
+    if (String(raw == null ? "" : raw).trim().length > 60) {
+      return res.status(400).json({ success: false, message: "The custom number is too long (60 characters at most)" });
+    }
+    const customNumber = cleanCustomNo(raw);
+    const db = await connectToDatabase();
+    const col = db.collection(ORDERS);
+    const _id = new ObjectId(req.params.id);
+    const order = await col.findOne({ _id }, { projection: { invoiceNumber: 1, customNumber: 1 } });
+    if (!order) return res.status(404).json({ success: false, message: "Not found" });
+    const previous = order.customNumber || "";
+    if (previous === customNumber) {
+      return res.json({ success: true, customNumber, changed: false, sameCustomNumber: await ordersWithCustomNo(db, customNumber, _id) });
+    }
+    const stamp = { customNumberAt: new Date(), customNumberBy: actorOf(req) };
+    await col.updateOne(
+      { _id },
+      customNumber ? { $set: { customNumber, ...stamp } } : { $unset: { customNumber: "" }, $set: stamp },
+    );
+    await db
+      .collection(DISPATCH_UPLOADS)
+      .updateMany({ linkedOrderId: _id }, { $set: { linkedCustomNumber: customNumber || null } });
+    return res.json({
+      success: true,
+      customNumber,
+      changed: true,
+      previous,
+      sameCustomNumber: await ordersWithCustomNo(db, customNumber, _id),
+    });
+  } catch (e) {
+    console.error("InFlow custom number error:", e);
+    return res.status(500).json({ success: false, message: "Failed to save the custom number" });
   }
 });
 
@@ -659,6 +1320,231 @@ router.put("/salesorders/:id/prices", CREATE, async (req, res) => {
   }
 });
 
+// ── PUT /inflow/salesorders/:id/lines ───────────────────────────────
+// Change an order made in the dashboard (user 2026-12-30): add and remove
+// lines, change quantities and prices — until a payment is recorded. Body:
+// { updatedAt, lines: [{ key?, sku, imbSku, description, quantity,
+// unitPrice }], includeTax, invoice?, invoiceDate? } — the whole new list;
+// key = the line's lineKey from GET (none = a new line); updatedAt = the
+// order's, as read. A quantity can't go under what is dispatched, a line
+// with a dispatch can't be removed or become another item, and nothing
+// changes while a PDA pick of the order is unfinished. The dispatch record
+// follows (syncDispatchLines). invoice: true turns an Uninvoiced order into
+// a normal unpaid one, dated invoiceDate (dd/mm/yyyy; today when blank).
+const MAX_ORDER_LINES = 2000;
+const MAX_LINE_QTY = 1000000;
+router.put("/salesorders/:id/lines", CREATE, async (req, res) => {
+  try {
+    if (!ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ success: false, message: "Bad id" });
+    }
+    const body = req.body || {};
+    const sent = Array.isArray(body.lines) ? body.lines : null;
+    if (!sent || !sent.length) {
+      return res.status(400).json({ success: false, message: "An order needs at least one line" });
+    }
+    if (sent.length > MAX_ORDER_LINES) {
+      return res.status(400).json({ success: false, message: "Too many lines (max 2,000)" });
+    }
+    if (typeof body.includeTax !== "boolean") {
+      return res.status(400).json({ success: false, message: "Say whether GST is included" });
+    }
+
+    const db = await connectToDatabase();
+    const col = db.collection(ORDERS);
+    const _id = new ObjectId(req.params.id);
+    const order = await col.findOne({ _id });
+    if (!order) return res.status(404).json({ success: false, message: "Not found" });
+    const rec = await db.collection(DISPATCH_UPLOADS).findOne({ linkedOrderId: _id });
+    const block = lineEditBlock(order, rec);
+    if (block) return res.status(400).json({ success: false, message: block });
+    const CHANGED = "The order changed meanwhile — reopen it and try again";
+    const stamp = order.updatedAt ? new Date(order.updatedAt).toISOString() : "";
+    const sentStamp = body.updatedAt ? new Date(body.updatedAt) : null;
+    if (!sentStamp || isNaN(sentStamp) || sentStamp.toISOString() !== stamp) {
+      return res.status(409).json({ success: false, message: CHANGED });
+    }
+    if (rec) {
+      const open = await openPickOf(db, _id);
+      if (open) {
+        return res.status(409).json({
+          success: false,
+          message: `${open.picker || "Someone"} has an unfinished pick of this order on the PDA — it must be submitted or discarded first`,
+        });
+      }
+    }
+
+    const pairs = rec ? pairLines(order, rec) : new Map();
+    const cur = (order.lineItems || []).map((li, i) => ({
+      li: li || {},
+      i,
+      key: (li && li.lineId) || "i" + i,
+      lineId: (li && li.lineId) || newLineId(),
+      dispatched: rec && pairs.has(i) ? num(rec.lineItems[pairs.get(i)].dispatchedQty) : 0,
+    }));
+    const byKey = new Map(cur.map((c) => [c.key, c]));
+    const label = (l) => l.description || l.imbSku || l.sku || "a line";
+    const seen = new Set();
+    const next = [];
+    const added = [];
+    const changed = [];
+    for (let n = 0; n < sent.length; n++) {
+      const b = sent[n] || {};
+      const sku = String(b.sku == null ? "" : b.sku).trim();
+      const imbSku = String(b.imbSku == null ? "" : b.imbSku).trim();
+      const description = String(b.description == null ? "" : b.description).trim();
+      const quantity = num(b.quantity);
+      const unitPrice = b.unitPrice === "" || b.unitPrice == null ? 0 : Number(b.unitPrice);
+      if (!sku && !imbSku && !description) {
+        return res.status(400).json({ success: false, message: `Line ${n + 1} needs a description, a barcode or a SKU` });
+      }
+      if (!(quantity > 0) || quantity > MAX_LINE_QTY) {
+        return res.status(400).json({ success: false, message: `Line ${n + 1}: the quantity must be above 0` });
+      }
+      if (!Number.isFinite(unitPrice) || unitPrice < 0 || unitPrice > MAX_UNIT_PRICE) {
+        return res.status(400).json({ success: false, message: `Line ${n + 1}: the price must be 0 or more` });
+      }
+      const price = round2(unitPrice);
+      const fields = { sku, description, quantity, unitPrice: price, subTotal: round2(quantity * price) };
+      const key = b.key == null ? "" : String(b.key);
+      if (!key) {
+        const line = { lineId: newLineId(), ...fields };
+        if (imbSku) line.imbSku = imbSku;
+        next.push(line);
+        added.push(line);
+        continue;
+      }
+      const c = byKey.get(key);
+      if (!c || seen.has(key)) return res.status(409).json({ success: false, message: CHANGED });
+      seen.add(key);
+      const old = c.li;
+      if (quantity < c.dispatched) {
+        return res.status(400).json({
+          success: false,
+          message: `"${label(fields)}": ${c.dispatched} already dispatched — the quantity can't be less`,
+        });
+      }
+      if (c.dispatched > 0 && (sku !== String(old.sku || "") || imbSku !== String(old.imbSku || ""))) {
+        return res.status(400).json({
+          success: false,
+          message: `"${label(old)}" is already dispatched in part — its barcode and SKU can't change`,
+        });
+      }
+      const line = { ...old, ...fields, lineId: c.lineId };
+      if (imbSku) line.imbSku = imbSku;
+      else delete line.imbSku;
+      const ch = {};
+      if (num(old.quantity) !== quantity) ch.quantity = { from: num(old.quantity), to: quantity };
+      if (round2(old.unitPrice) !== price) ch.unitPrice = { from: round2(old.unitPrice), to: price };
+      if (String(old.sku || "") !== sku) ch.barcode = { from: String(old.sku || ""), to: sku };
+      if (String(old.imbSku || "") !== imbSku) ch.imbSku = { from: String(old.imbSku || ""), to: imbSku };
+      if (String(old.description || "") !== description) ch.descriptionFrom = String(old.description || "");
+      if (Object.keys(ch).length) changed.push({ lineId: c.lineId, sku, description, ...ch });
+      next.push(line);
+    }
+    const removed = [];
+    for (const c of cur) {
+      if (seen.has(c.key)) continue;
+      if (c.dispatched > 0) {
+        return res.status(400).json({
+          success: false,
+          message: `"${label(c.li)}" has ${c.dispatched} dispatched — it can't be removed`,
+        });
+      }
+      removed.push({
+        lineId: c.lineId,
+        sku: c.li.sku || "",
+        imbSku: c.li.imbSku || "",
+        description: c.li.description || "",
+        quantity: num(c.li.quantity),
+        unitPrice: round2(c.li.unitPrice),
+      });
+    }
+    // a new line typed with a barcode only: our SKU from the mapping list
+    await stampMappedSkus(db, added);
+
+    const subtotal = round2(next.reduce((s, li) => s + num(li.subTotal), 0));
+    const tax = body.includeTax ? round2(subtotal * 0.1) : 0;
+    const totalAmount = round2(subtotal + tax);
+    const invoicing = body.invoice === true && order.uninvoiced === true;
+    const newIds = cur.some((c) => !c.li.lineId);
+    if (!added.length && !removed.length && !changed.length && !invoicing && !newIds && tax === round2(order.tax)) {
+      return res.json({
+        success: true,
+        changed: false,
+        subtotal: round2(order.subtotal),
+        tax: round2(order.tax),
+        totalAmount: round2(order.totalAmount),
+      });
+    }
+
+    const now = new Date();
+    const by = actorOf(req);
+    // paired with its record for the first time: the record's lines take
+    // the same ids, so they can follow the order from here on
+    if (rec) {
+      const ids = {};
+      for (const c of cur) {
+        const j = pairs.get(c.i);
+        if (j !== undefined && rec.lineItems[j].lineId !== c.lineId) ids[`lineItems.${j}.lineId`] = c.lineId;
+      }
+      if (Object.keys(ids).length) await db.collection(DISPATCH_UPLOADS).updateOne({ _id: rec._id }, { $set: ids });
+    }
+
+    const set = { lineItems: next, subtotal, tax, totalAmount, isCreditNote: false, updatedAt: now };
+    const update = { $set: set };
+    if (invoicing) {
+      const raw = body.invoiceDate != null && String(body.invoiceDate).trim() ? String(body.invoiceDate).trim() : null;
+      set.invoiceDate = parseDMY(raw) || new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      set.invoiceDateRaw = raw;
+      set.invoicedAt = now;
+      set.invoicedBy = by;
+      update.$unset = { uninvoiced: "" };
+    }
+    const strip = (l) => ({ lineId: l.lineId, sku: l.sku || "", imbSku: l.imbSku || "", description: l.description || "", quantity: num(l.quantity), unitPrice: round2(l.unitPrice) });
+    update.$push = {
+      lineEdits: {
+        at: now,
+        by,
+        added: added.slice(0, 500).map(strip),
+        removed: removed.slice(0, 500),
+        changed: changed.slice(0, 500),
+        subtotal: { from: round2(order.subtotal), to: subtotal },
+        tax: { from: round2(order.tax), to: tax },
+        totalAmount: { from: round2(order.totalAmount), to: totalAmount },
+        ...(invoicing ? { invoiced: true } : {}),
+      },
+    };
+    // only while still unpaid and unchanged since it was read
+    const r = await col.updateOne(
+      {
+        _id,
+        updatedAt: order.updatedAt == null ? null : order.updatedAt,
+        paidAmount: { $not: { $gt: 0 } },
+        $or: [{ payments: { $exists: false } }, { payments: { $size: 0 } }],
+      },
+      update,
+    );
+    if (!r.matchedCount) return res.status(409).json({ success: false, message: CHANGED });
+    const dispatch = rec ? await syncDispatchLines(db, _id, by) : null;
+    return res.json({
+      success: true,
+      changed: true,
+      added: added.length,
+      removed: removed.length,
+      changedLines: changed.length,
+      invoiced: invoicing,
+      subtotal,
+      tax,
+      totalAmount,
+      dispatch,
+    });
+  } catch (e) {
+    console.error("InFlow order lines error:", e);
+    return res.status(500).json({ success: false, message: "Failed to save the order" });
+  }
+});
+
 // ── GET /inflow/salesorders/:id/credits ─────────────────────────────
 // Credit notes for THIS order's customer that still have credit to apply.
 // available = paidAmount - totalAmount  (credit consumed lowers paidAmount).
@@ -748,8 +1634,9 @@ router.post("/salesorders/:id/payment", PAY, async (req, res) => {
     const by = (req.user && (req.user.username || req.user.email)) || null;
     const byId = req.user ? req.user._id : null;
 
-    const order = await col.findOne({ _id }, { projection: { customerName: 1, invoiceNumber: 1 } });
+    const order = await col.findOne({ _id }, { projection: { customerName: 1, invoiceNumber: 1, uninvoiced: 1 } });
     if (!order) return res.status(404).json({ success: false, message: "Not found" });
+    if (order.uninvoiced === true) return res.status(400).json({ success: false, message: NOT_INVOICED_MSG });
 
     const payments = [];
     const cnUpdates = [];
@@ -925,6 +1812,13 @@ router.get("/customers", VIEW_CUSTOMERS, async (req, res) => {
       .collection(ORDERS)
       .aggregate([
         { $match: match },
+        // an Uninvoiced order (2026-12-30) counts as an order, not as money
+        {
+          $addFields: {
+            totalAmount: { $cond: [{ $eq: ["$uninvoiced", true] }, 0, { $ifNull: ["$totalAmount", 0] }] },
+            paidAmount: { $cond: [{ $eq: ["$uninvoiced", true] }, 0, { $ifNull: ["$paidAmount", 0] }] },
+          },
+        },
         {
           $group: {
             _id: "$customerName",
@@ -933,11 +1827,21 @@ router.get("/customers", VIEW_CUSTOMERS, async (req, res) => {
             invoiced: { $sum: { $cond: [{ $gt: ["$totalAmount", 0] }, "$totalAmount", 0] } },
             credits: { $sum: { $cond: [{ $lt: ["$totalAmount", 0] }, "$totalAmount", 0] } },
             paid: { $sum: { $ifNull: ["$paidAmount", 0] } },
+            // What the customer owes (each order's unpaid part) and the
+            // credit it can still use (each credit note's unapplied part,
+            // plus any overpayment), as Zoho shows a customer's
+            // receivables and unused credits. outstanding = the two netted.
+            balance: {
+              $sum: { $max: [0, { $subtract: [{ $ifNull: ["$totalAmount", 0] }, { $ifNull: ["$paidAmount", 0] }] }] },
+            },
+            availableCredit: {
+              $sum: { $max: [0, { $subtract: [{ $ifNull: ["$paidAmount", 0] }, { $ifNull: ["$totalAmount", 0] }] }] },
+            },
             lastInvoiceDate: { $max: "$invoiceDate" },
           },
         },
         { $addFields: { name: "$_id", outstanding: { $subtract: ["$totalAmount", "$paid"] } } },
-        { $sort: { outstanding: -1, name: 1 } },
+        { $sort: { balance: -1, name: 1 } },
         { $limit: 1000 },
       ])
       .toArray();
@@ -946,16 +1850,23 @@ router.get("/customers", VIEW_CUSTOMERS, async (req, res) => {
     // created up front (e.g. to link a dispatch record to, before any order
     // exists) live in inflow_customers — fold them in with zeroed figures
     // so they're visible and manageable here too.
-    const knownNames = new Set(rows.map((r) => r.name));
+    const knownNames = new Set(rows.map((r) => String(r.name).toLowerCase()));
     const custMatch = {};
     if (search) custMatch.name = { $regex: escapeRegex(search), $options: "i" };
     const custDocs = await db
       .collection(CUSTOMERS)
-      .find(custMatch, { projection: { name: 1 } })
+      .find(custMatch, {
+        projection: { name: 1, nameLower: 1, portalEnabled: 1, phone: 1, email: 1, address: 1, remark: 1, priceList: 1, defaultVendor: 1 },
+      })
       .limit(1000)
       .toArray();
+    const docByName = new Map();
     for (const c of custDocs) {
-      if (!c.name || knownNames.has(c.name)) continue;
+      if (c.name) docByName.set(c.nameLower || String(c.name).toLowerCase(), c);
+    }
+    for (const c of custDocs) {
+      if (!c.name || knownNames.has(String(c.name).toLowerCase())) continue;
+      knownNames.add(String(c.name).toLowerCase());
       rows.push({
         _id: c.name,
         name: c.name,
@@ -965,19 +1876,21 @@ router.get("/customers", VIEW_CUSTOMERS, async (req, res) => {
         credits: 0,
         paid: 0,
         outstanding: 0,
+        balance: 0,
+        availableCredit: 0,
         lastInvoiceDate: null,
       });
     }
-    rows.sort((a, b) => (b.outstanding - a.outstanding) || String(a.name).localeCompare(String(b.name)));
+    rows.forEach((r) => {
+      r.balance = round2(r.balance);
+      r.availableCredit = round2(r.availableCredit);
+      Object.assign(r, customerView(docByName.get(String(r.name).toLowerCase())));
+    });
+    rows.sort((a, b) => (b.balance - a.balance) || String(a.name).localeCompare(String(b.name)));
 
     // Annotate each customer with portal status + login count.
     const names = rows.map((r) => r.name).filter(Boolean);
     if (names.length) {
-      const enabledDocs = await db
-        .collection(CUSTOMERS)
-        .find({ name: { $in: names }, portalEnabled: true }, { projection: { name: 1 } })
-        .toArray();
-      const enabled = new Set(enabledDocs.map((c) => c.name));
       const countDocs = await db
         .collection(USERS)
         .aggregate([
@@ -988,7 +1901,8 @@ router.get("/customers", VIEW_CUSTOMERS, async (req, res) => {
       const counts = {};
       countDocs.forEach((c) => { counts[c._id] = c.n; });
       rows.forEach((r) => {
-        r.portalEnabled = enabled.has(r.name);
+        const doc = docByName.get(String(r.name).toLowerCase());
+        r.portalEnabled = !!(doc && doc.portalEnabled);
         r.portalUserCount = counts[r.name] || 0;
       });
     }
@@ -997,6 +1911,195 @@ router.get("/customers", VIEW_CUSTOMERS, async (req, res) => {
   } catch (e) {
     console.error("InFlow customers error:", e);
     return res.status(500).json({ success: false, message: "Failed to load customers" });
+  }
+});
+
+// ── POST /inflow/customers ──────────────────────────────────────────
+// Add a customer. Body { name, phone, email, address, remark, priceList, defaultVendor }.
+router.post("/customers", CREATE, async (req, res) => {
+  try {
+    const name = customerNameOf(req.body && req.body.name);
+    if (!name) return res.status(400).json({ success: false, message: "The customer's name is required" });
+    if (name.length > 200) return res.status(400).json({ success: false, message: "The name is too long (200 characters at most)" });
+    const f = customerFieldsOf(req.body);
+    if (f.error) return res.status(400).json({ success: false, message: f.error });
+    const db = await connectToDatabase();
+    const badVendor = await checkDefaultVendor(db, f);
+    if (badVendor) return res.status(400).json({ success: false, message: badVendor });
+    const nameLower = name.toLowerCase();
+    const now = new Date();
+    const by = (req.user && req.user.username) || "";
+    // An existing name is refused, also one that only orders use so far
+    // (the webhook makes a record for every customer it sees, so that is a
+    // safety net).
+    const dup = await db.collection(CUSTOMERS).findOne({ nameLower }, { projection: { name: 1 } });
+    const dupOrder = dup
+      ? null
+      : await db.collection(ORDERS).findOne(
+          { customerName: { $regex: "^" + escapeRegex(name) + "$", $options: "i" } },
+          { projection: { customerName: 1 } },
+        );
+    if (dup || dupOrder) {
+      return res.status(409).json({
+        success: false,
+        message: `There is already a customer called "${(dup && dup.name) || dupOrder.customerName}"`,
+      });
+    }
+    const doc = { name, nameLower, ...f.set, createdAt: now, createdBy: by, updatedAt: now };
+    let r;
+    try {
+      r = await db.collection(CUSTOMERS).insertOne(doc);
+    } catch (e) {
+      if (e && e.code === 11000) {
+        return res.status(409).json({ success: false, message: `There is already a customer called "${name}"` });
+      }
+      throw e;
+    }
+    doc._id = r.insertedId;
+    return res.json({ success: true, customer: { name, ...customerView(doc) } });
+  } catch (e) {
+    console.error("InFlow customer create error:", e);
+    return res.status(500).json({ success: false, message: "Failed to add the customer" });
+  }
+});
+
+// ── PUT /inflow/customers/:name ─────────────────────────────────────
+// Edit a customer's details. Body: any of { name, phone, email, address,
+// remark, priceList, defaultVendor }; a blank field is cleared. A customer known only from
+// its orders gets its record here. Each change is kept in `edits` (last 50).
+router.put("/customers/:name", CREATE, async (req, res) => {
+  try {
+    const current = customerNameOf(req.params.name);
+    if (!current) return res.status(400).json({ success: false, message: "Customer required" });
+    const f = customerFieldsOf(req.body);
+    if (f.error) return res.status(400).json({ success: false, message: f.error });
+    const db = await connectToDatabase();
+    const badVendor = await checkDefaultVendor(db, f);
+    if (badVendor) return res.status(400).json({ success: false, message: badVendor });
+    const now = new Date();
+    const by = (req.user && req.user.username) || "";
+
+    let doc = await db.collection(CUSTOMERS).findOne({ nameLower: current.toLowerCase() });
+    if (!doc) {
+      const order = await db.collection(ORDERS).findOne(
+        { customerName: { $regex: "^" + escapeRegex(current) + "$", $options: "i" } },
+        { projection: { customerName: 1 } },
+      );
+      if (!order) return res.status(404).json({ success: false, message: "Customer not found" });
+      const r = await db.collection(CUSTOMERS).findOneAndUpdate(
+        { nameLower: order.customerName.toLowerCase() },
+        { $setOnInsert: { name: order.customerName, nameLower: order.customerName.toLowerCase(), createdAt: now } },
+        { upsert: true, returnDocument: "after" },
+      );
+      doc = r ? r.value || r : null;
+      if (!doc) return res.status(500).json({ success: false, message: "Failed to save the customer" });
+    }
+
+    const set = { ...f.set };
+    const unset = { ...f.unset };
+    // A new name — only while nothing uses the old one.
+    if (req.body && "name" in req.body) {
+      const name = customerNameOf(req.body.name);
+      if (!name) return res.status(400).json({ success: false, message: "The customer's name is required" });
+      if (name.length > 200) return res.status(400).json({ success: false, message: "The name is too long (200 characters at most)" });
+      if (name !== doc.name) {
+        const links = await customerLinks(db, doc);
+        const used = [
+          links.orders && `${links.orders} order${links.orders === 1 ? "" : "s"}`,
+          links.logins && `${links.logins} portal login${links.logins === 1 ? "" : "s"}`,
+          links.dispatches && `${links.dispatches} dispatch record${links.dispatches === 1 ? "" : "s"}`,
+        ].filter(Boolean);
+        if (used.length) {
+          return res.status(409).json({
+            success: false,
+            message: `The name can't change: ${used.join(", ")} use "${doc.name}"`,
+          });
+        }
+        if (name.toLowerCase() !== doc.nameLower) {
+          const dup = await db.collection(CUSTOMERS).findOne(
+            { nameLower: name.toLowerCase(), _id: { $ne: doc._id } },
+            { projection: { name: 1 } },
+          );
+          if (dup) return res.status(409).json({ success: false, message: `There is already a customer called "${dup.name}"` });
+        }
+        set.name = name;
+        set.nameLower = name.toLowerCase();
+      }
+    }
+
+    // What changed, for the history.
+    const changes = {};
+    for (const k of Object.keys(set)) {
+      if (k === "nameLower") continue;
+      if ((doc[k] || "") !== set[k]) changes[k] = { from: doc[k] || null, to: set[k] };
+    }
+    for (const k of Object.keys(unset)) {
+      if (doc[k]) changes[k] = { from: doc[k], to: null };
+      else delete unset[k];
+    }
+    if (!Object.keys(changes).length) {
+      return res.json({ success: true, unchanged: true, customer: { name: doc.name, ...customerView(doc) } });
+    }
+    for (const k of Object.keys(set)) if (k !== "nameLower" && !changes[k]) delete set[k];
+    if (!set.name) delete set.nameLower;
+
+    const update = {
+      $set: { ...set, updatedAt: now, updatedBy: by },
+      $push: { edits: { $each: [{ at: now, by, changes }], $slice: -50 } },
+    };
+    if (Object.keys(unset).length) update.$unset = unset;
+    let r;
+    try {
+      r = await db.collection(CUSTOMERS).findOneAndUpdate({ _id: doc._id }, update, { returnDocument: "after" });
+    } catch (e) {
+      if (e && e.code === 11000) {
+        return res.status(409).json({ success: false, message: `There is already a customer called "${set.name}"` });
+      }
+      throw e;
+    }
+    const after = r ? r.value || r : null;
+    if (!after) return res.status(404).json({ success: false, message: "Customer not found" });
+    return res.json({ success: true, customer: { name: after.name, ...customerView(after) } });
+  } catch (e) {
+    console.error("InFlow customer update error:", e);
+    return res.status(500).json({ success: false, message: "Failed to save the customer" });
+  }
+});
+
+// ── GET /inflow/customer-prices?customer=&skus=a,b ──────────────────
+// The customer's price list and its rate for each SKU (ex GST, from the
+// stock register), for New Order. A SKU with no rate in the list — not in
+// the register, never priced, or still the 9999.99 placeholder — is null.
+//   reply { priceList: { key, label } | null, prices: { sku: rate | null } }
+router.get("/customer-prices", CREATE, async (req, res) => {
+  try {
+    const name = customerNameOf(req.query.customer);
+    if (!name) return res.json({ success: true, priceList: null, prices: {} });
+    const skus = [...new Set(
+      String(req.query.skus || "").split(",").map((x) => x.trim()).filter(Boolean),
+    )].slice(0, 300);
+    const db = await connectToDatabase();
+    const cust = await db.collection(CUSTOMERS).findOne({ nameLower: name.toLowerCase() }, { projection: { priceList: 1 } });
+    const key = cust && CUSTOMER_PRICE_LISTS[cust.priceList] ? cust.priceList : null;
+    if (!key) return res.json({ success: true, priceList: null, prices: {} });
+    const { label, field } = CUSTOMER_PRICE_LISTS[key];
+    const prices = {};
+    skus.forEach((k) => { prices[k] = null; });
+    if (skus.length) {
+      const items = await db
+        .collection(STOCK_ITEMS)
+        .find({ sku: { $in: skus } }, { projection: { sku: 1, [field]: 1 } })
+        .toArray();
+      for (const it of items) {
+        const v = Number(it[field]);
+        if (it[field] == null || !Number.isFinite(v) || v <= 0 || Math.abs(v - PLACEHOLDER_RATE) < 0.001) continue;
+        if (prices[it.sku] == null) prices[it.sku] = round2(v);
+      }
+    }
+    return res.json({ success: true, priceList: { key, label }, prices });
+  } catch (e) {
+    console.error("InFlow customer prices error:", e);
+    return res.status(500).json({ success: false, message: "Failed to load the price list" });
   }
 });
 
@@ -1021,16 +2124,565 @@ router.get("/filters", VIEW_ORDERS, async (req, res) => {
     // a dispatch record often exists before any InFlow sales order does.
     const custDocs = await db
       .collection(CUSTOMERS)
-      .find({ name: { $nin: [null, ""] } }, { projection: { name: 1 } })
+      .find({ name: { $nin: [null, ""] } }, { projection: { name: 1, defaultVendor: 1 } })
       .limit(2000)
       .toArray();
     const allCustomers = [...new Set(customers.concat(custDocs.map((c) => c.name)))].sort((a, b) =>
       String(a).localeCompare(String(b)),
     );
-    return res.json({ success: true, customers: allCustomers, vendors });
+    // New Order's vendor list: the vendors on orders plus the ones kept on
+    // the Vendor page (added or edited there — `listed`). A record the
+    // webhook made for a name no order uses any more stays out.
+    const vendorDocs = await db
+      .collection(VENDORS)
+      .find({ listed: true, name: { $nin: [null, ""] } }, { projection: { name: 1, isDefault: 1 } })
+      .limit(2000)
+      .toArray();
+    const seenVendor = new Set(vendors.map((v) => String(v).toLowerCase()));
+    const vendorOptions = vendors
+      .concat(vendorDocs.map((v) => v.name).filter((n) => !seenVendor.has(String(n).toLowerCase())))
+      .sort((a, b) => String(a).localeCompare(String(b)));
+    // The vendor New Order starts with: the customer's own (InFlow →
+    // Customer), else the one marked Default on the Vendor page. A customer's
+    // vendor that is no longer offered is left out.
+    const optionByLower = new Map(vendorOptions.map((v) => [String(v).toLowerCase(), v]));
+    const def = vendorDocs.find((v) => v.isDefault);
+    const customerVendors = {};
+    for (const c of custDocs) {
+      const v = c.defaultVendor && optionByLower.get(String(c.defaultVendor).toLowerCase());
+      if (v) customerVendors[String(c.name).toLowerCase()] = v;
+    }
+    return res.json({
+      success: true,
+      customers: allCustomers,
+      vendors,
+      vendorOptions,
+      defaultVendor: def ? def.name : "",
+      customerVendors,
+    });
   } catch (e) {
     console.error("InFlow filters error:", e);
     return res.status(500).json({ success: false, message: "Failed to load filters" });
+  }
+});
+
+// ── Vendors (user ask 2026-12-29) ───────────────────────────────────
+// InFlow → Vendor: each vendor's details for the invoices drawn in the
+// dashboard (orders without an InFlow PDF) — address, email, tel, mobile and
+// the bank details (bank, account name, ABN, BSB, ACC) — kept on its record
+// as invoiceDetails, the same object Sales Orders' Invoice details edits. A
+// vendor can also be added up front, so New Order offers it. The name is
+// what an order carries (vendor), so it only changes while no order uses it,
+// and only an unused vendor can be deleted.
+const VENDOR_FIELDS = { address: 500, email: 200, phone: 60, mobile: 60, bank: 120, accountName: 200, abn: 30, bsb: 20, acc: 40 };
+const VENDOR_LABELS = { address: "Address", email: "Email", phone: "Tel", mobile: "Mobile", bank: "Bank", accountName: "Name", abn: "ABN", bsb: "BSB", acc: "ACC" };
+
+function vendorView(doc, stats) {
+  const d = doc || {};
+  const det = d.invoiceDetails || {};
+  const out = { id: d._id || null, name: d.name || "" };
+  for (const k of Object.keys(VENDOR_FIELDS)) out[k] = det[k] ? String(det[k]) : "";
+  out.listed = !!d.listed;
+  out.isDefault = !!d.isDefault; // the vendor New Order starts with
+  out.mail = vendorMail.view(d.emailSettings); // its email settings, never the password
+  out.updatedAt = d.invoiceDetailsAt || null;
+  out.updatedBy = d.invoiceDetailsBy || "";
+  out.orderCount = (stats && stats.orderCount) || 0;
+  out.generatedCount = (stats && stats.generatedCount) || 0; // orders the dashboard draws the invoice for
+  out.lastInvoiceDate = (stats && stats.lastInvoiceDate) || null;
+  return out;
+}
+
+// Body → { details, error } for the fields present in it (blank = cleared).
+function vendorFieldsOf(body, current) {
+  const b = body || {};
+  const details = { ...(current || {}) };
+  for (const [k, max] of Object.entries(VENDOR_FIELDS)) {
+    if (!(k in b)) continue;
+    const v = String(b[k] == null ? "" : b[k]).trim();
+    if (v.length > max) return { error: VENDOR_LABELS[k] + " is too long (" + max + " characters at most)" };
+    if (k === "email" && v && v.indexOf("@") < 1) return { error: "That email address doesn't look right" };
+    if (v) details[k] = v;
+    else delete details[k];
+  }
+  return { details };
+}
+
+// The customers whose default vendor is this name.
+function vendorCustomersMatch(name) {
+  return { defaultVendor: { $regex: "^" + escapeRegex(name) + "$", $options: "i" } };
+}
+
+// The orders that carry this vendor (by its id or its name).
+function vendorOrdersMatch(doc) {
+  return { $or: [{ vendorId: doc._id }, { vendor: { $regex: "^" + escapeRegex(doc.name) + "$", $options: "i" } }] };
+}
+
+// GET /inflow/vendors → every vendor with its details and order count
+router.get("/vendors", VIEW_ORDERS, async (req, res) => {
+  try {
+    const db = await connectToDatabase();
+    const [docs, stats] = await Promise.all([
+      db.collection(VENDORS).find({ name: { $nin: [null, ""] } }).limit(2000).toArray(),
+      db
+        .collection(ORDERS)
+        .aggregate([
+          { $match: { vendor: { $nin: [null, ""] } } },
+          {
+            $group: {
+              _id: { $toLower: "$vendor" },
+              name: { $first: "$vendor" },
+              orderCount: { $sum: 1 },
+              generatedCount: { $sum: { $cond: [{ $in: [{ $ifNull: ["$invoiceUrl", ""] }, ["", null]] }, 1, 0] } },
+              lastInvoiceDate: { $max: "$invoiceDate" },
+            },
+          },
+        ])
+        .toArray(),
+    ]);
+    const byName = new Map(stats.map((x) => [x._id, x]));
+    const seen = new Set();
+    const rows = [];
+    for (const d of docs) {
+      const key = d.nameLower || String(d.name).toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      rows.push(vendorView(d, byName.get(key)));
+    }
+    // a vendor only orders know (no record yet): listed, and gets its record on the first save
+    for (const x of stats) if (!seen.has(x._id)) rows.push(vendorView({ name: x.name }, x));
+    rows.sort((a, b) => b.orderCount - a.orderCount || String(a.name).localeCompare(String(b.name)));
+    return res.json({ success: true, rows });
+  } catch (e) {
+    console.error("InFlow vendors error:", e);
+    return res.status(500).json({ success: false, message: "Failed to load vendors" });
+  }
+});
+
+// POST /inflow/vendors → add a vendor. Body { name, address, email, phone,
+// mobile, bank, accountName, abn, bsb, acc, isDefault }. isDefault: true marks
+// it as the vendor New Order starts with (the mark leaves the one that had it).
+router.post("/vendors", CREATE, async (req, res) => {
+  try {
+    const name = customerNameOf(req.body && req.body.name);
+    if (!name) return res.status(400).json({ success: false, message: "The vendor's name is required" });
+    if (name.length > 200) return res.status(400).json({ success: false, message: "The name is too long (200 characters at most)" });
+    const f = vendorFieldsOf(req.body, null);
+    if (f.error) return res.status(400).json({ success: false, message: f.error });
+    const db = await connectToDatabase();
+    const nameLower = name.toLowerCase();
+    const dup = await db.collection(VENDORS).findOne({ nameLower }, { projection: { name: 1 } });
+    if (dup) return res.status(409).json({ success: false, message: 'There is already a vendor called "' + dup.name + '"' });
+    const now = new Date();
+    const by = (req.user && req.user.username) || "";
+    const doc = {
+      name,
+      nameLower,
+      listed: true,
+      invoiceDetails: f.details,
+      invoiceDetailsAt: now,
+      invoiceDetailsBy: by,
+      createdAt: now,
+      createdBy: by,
+      updatedAt: now,
+    };
+    const r = await db.collection(VENDORS).insertOne(doc);
+    doc._id = r.insertedId;
+    // Default: only one vendor carries the mark
+    if (req.body && req.body.isDefault === true) {
+      await db.collection(VENDORS).updateMany({ isDefault: true, _id: { $ne: doc._id } }, { $unset: { isDefault: "" } });
+      await db.collection(VENDORS).updateOne({ _id: doc._id }, { $set: { isDefault: true } });
+      doc.isDefault = true;
+    }
+    return res.json({ success: true, vendor: vendorView(doc) });
+  } catch (e) {
+    console.error("InFlow vendor create error:", e);
+    return res.status(500).json({ success: false, message: "Failed to add the vendor" });
+  }
+});
+
+// PUT /inflow/vendors/:id → edit a vendor. Body: any of the fields above; a
+// blank one is cleared. Body.name renames it while no order uses it.
+router.put("/vendors/:id", CREATE, async (req, res) => {
+  try {
+    if (!ObjectId.isValid(req.params.id)) return res.status(400).json({ success: false, message: "Bad id" });
+    const db = await connectToDatabase();
+    const col = db.collection(VENDORS);
+    const doc = await col.findOne({ _id: new ObjectId(req.params.id) });
+    if (!doc) return res.status(404).json({ success: false, message: "Vendor not found" });
+    const f = vendorFieldsOf(req.body, doc.invoiceDetails);
+    if (f.error) return res.status(400).json({ success: false, message: f.error });
+    const now = new Date();
+    const b = req.body || {};
+    const set = { listed: true, updatedAt: now };
+    // the details' "last edited" only moves when a detail was sent
+    if (Object.keys(VENDOR_FIELDS).some((k) => k in b)) {
+      set.invoiceDetails = f.details;
+      set.invoiceDetailsAt = now;
+      set.invoiceDetailsBy = (req.user && req.user.username) || "";
+    }
+    if (b.isDefault === true) set.isDefault = true;
+    const dropDefault = b.isDefault === false && !!doc.isDefault;
+    if ("name" in b) {
+      const name = customerNameOf(b.name);
+      if (!name) return res.status(400).json({ success: false, message: "The vendor's name is required" });
+      if (name.length > 200) return res.status(400).json({ success: false, message: "The name is too long (200 characters at most)" });
+      if (name !== doc.name) {
+        const used = await db.collection(ORDERS).countDocuments(vendorOrdersMatch(doc));
+        if (used) {
+          return res.status(409).json({
+            success: false,
+            message: used + " order" + (used === 1 ? " uses" : "s use") + " this vendor's name, so it can't change",
+          });
+        }
+        const clash = await col.findOne({ nameLower: name.toLowerCase(), _id: { $ne: doc._id } }, { projection: { name: 1 } });
+        if (clash) return res.status(409).json({ success: false, message: 'There is already a vendor called "' + clash.name + '"' });
+        set.name = name;
+        set.nameLower = name.toLowerCase();
+      }
+    }
+    if (set.isDefault) await col.updateMany({ isDefault: true, _id: { $ne: doc._id } }, { $unset: { isDefault: "" } });
+    await col.updateOne({ _id: doc._id }, dropDefault ? { $set: set, $unset: { isDefault: "" } } : { $set: set });
+    // customers that start with this vendor follow its new name
+    if (set.name) {
+      await db.collection(CUSTOMERS).updateMany(vendorCustomersMatch(doc.name), { $set: { defaultVendor: set.name } });
+    }
+    const stats = { orderCount: await db.collection(ORDERS).countDocuments(vendorOrdersMatch({ _id: doc._id, name: set.name || doc.name })) };
+    const after = { ...doc, ...set };
+    if (dropDefault) delete after.isDefault;
+    return res.json({ success: true, vendor: vendorView(after, stats) });
+  } catch (e) {
+    console.error("InFlow vendor update error:", e);
+    return res.status(500).json({ success: false, message: "Failed to save the vendor" });
+  }
+});
+
+// DELETE /inflow/vendors/:id → remove a vendor no order uses.
+router.delete("/vendors/:id", CREATE, async (req, res) => {
+  try {
+    if (!ObjectId.isValid(req.params.id)) return res.status(400).json({ success: false, message: "Bad id" });
+    const db = await connectToDatabase();
+    const col = db.collection(VENDORS);
+    const doc = await col.findOne({ _id: new ObjectId(req.params.id) }, { projection: { name: 1 } });
+    if (!doc) return res.status(404).json({ success: false, message: "Vendor not found" });
+    const used = await db.collection(ORDERS).countDocuments(vendorOrdersMatch(doc));
+    if (used) {
+      return res.status(409).json({
+        success: false,
+        message: used + " order" + (used === 1 ? " uses" : "s use") + " this vendor, so it can't be deleted",
+      });
+    }
+    await col.deleteOne({ _id: doc._id });
+    // customers that started with it go back to the default vendor
+    await db.collection(CUSTOMERS).updateMany(vendorCustomersMatch(doc.name), { $unset: { defaultVendor: "" } });
+    console.log("InFlow vendor deleted:", JSON.stringify(doc.name), "by", (req.user && req.user.username) || "?");
+    return res.json({ success: true });
+  } catch (e) {
+    console.error("InFlow vendor delete error:", e);
+    return res.status(500).json({ success: false, message: "Failed to delete the vendor" });
+  }
+});
+
+// ── Email settings per vendor, and emailing invoices (user ask 2026-12-29) ──
+// Each vendor has its own mail account (InFlow → Vendor → Email settings:
+// display name, email address, server, port, SSL mode, username, password —
+// utils/vendorMail; the password is kept encrypted and never sent back).
+// Sales Orders → Email Invoice sends the invoice PDF of one of its orders to
+// the customer from that account: InFlow's PDF when the order has one, else
+// the invoice the browser draws from the order (posted here as base64 — the
+// server never re-draws it). Every email is noted on the order: emailLog,
+// plus emailedAt / emailedTo for the list. The customer portal never gets
+// these fields.
+const MAX_INVOICE_PDF = 8 * 1024 * 1024;
+const aud = (v) => "$" + Math.abs(num(v)).toLocaleString("en-AU", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+async function mailPartyOf(db, coll, id, name, fields) {
+  const proj = { projection: { name: 1, ...fields } };
+  if (id && ObjectId.isValid(String(id))) {
+    const d = await db.collection(coll).findOne({ _id: new ObjectId(String(id)) }, proj);
+    if (d) return d;
+  }
+  if (name) return db.collection(coll).findOne({ nameLower: String(name).toLowerCase() }, proj);
+  return null;
+}
+const mailVendorOf = (db, order) => mailPartyOf(db, VENDORS, order.vendorId, order.vendor, { emailSettings: 1 });
+const mailCustomerOf = (db, order) => mailPartyOf(db, CUSTOMERS, order.customerId, order.customerName, { email: 1, invoiceDetails: 1 });
+
+// Why an order can't be emailed yet ("" when it can).
+function mailNotReadyReason(order, vendor) {
+  if (order && order.uninvoiced === true) return NOT_INVOICED_MSG;
+  const name = (vendor && vendor.name) || order.vendor || "";
+  if (!name) return "This order has no vendor, so there is no account to send it from.";
+  if (vendorMail.view(vendor && vendor.emailSettings).ready) return "";
+  return '"' + name + '" has no email settings yet — set them on InFlow → Vendor.';
+}
+
+// The subject, message and file name the Email Invoice dialog starts with.
+function invoiceEmailDraft(order, vendor, customer) {
+  const m = vendorMail.view(vendor && vendor.emailSettings);
+  const total = num(order.totalAmount);
+  const paid = num(order.paidAmount);
+  const credit = total < 0;
+  const number = String(order.invoiceNumber || "").trim();
+  const fromName = m.displayName || (vendor && vendor.name) || order.vendor || "";
+  // the customer's contact person, when its invoice details name one
+  const contact = String((customer && customer.invoiceDetails && customer.invoiceDetails.contact) || "").split(/\r?\n/)[0].trim();
+  const greet = (contact && !/[0-9@]/.test(contact) ? contact : "") || order.customerName || (customer && customer.name) || "";
+  const lines = [greet ? "Hi " + greet + "," : "Hi,", ""];
+  if (credit) {
+    lines.push("Please find attached credit note " + number + " for " + aud(total) + ".");
+  } else {
+    lines.push("Please find attached invoice " + number + " for " + aud(total) + ".");
+    const balance = round2(total - paid);
+    if (paid > 0 && balance > 0) lines.push(aud(paid) + " has been paid, so the balance due is " + aud(balance) + ".");
+    else if (paid > 0) lines.push("It has been paid in full — thank you.");
+  }
+  lines.push("", "Kind regards,", fromName);
+  return {
+    subject: (credit ? "Credit Note " : "Invoice ") + number + (fromName ? " from " + fromName : ""),
+    body: lines.join("\n"),
+    fileName: (credit ? "CreditNote-" : "Invoice-") + (number || "invoice").replace(/[\\/:*?"<>|]+/g, "_") + ".pdf",
+  };
+}
+
+// InFlow's own PDF of an order, from where the webhook keeps them.
+async function fetchInvoicePdf(url) {
+  const fail = (message) => Object.assign(new Error(message), { pdf: true });
+  let u, base;
+  try {
+    u = new URL(url);
+    base = new URL(INVOICE_BASE);
+  } catch (e) {
+    throw fail("This order's InFlow PDF has no usable address");
+  }
+  if (u.origin !== base.origin) throw fail("This order's PDF is not kept with the InFlow invoices, so it can't be attached");
+  let r;
+  try {
+    r = await fetch(u, { redirect: "error", signal: AbortSignal.timeout(20000) });
+  } catch (e) {
+    throw fail("Could not get this order's InFlow PDF — try again in a moment");
+  }
+  if (!r.ok) throw fail("Could not get this order's InFlow PDF (the file store answered " + r.status + ")");
+  if (Number(r.headers.get("content-length")) > MAX_INVOICE_PDF) throw fail("This order's InFlow PDF is too large to email");
+  return Buffer.from(await r.arrayBuffer());
+}
+
+// PUT /inflow/vendors/:id/email → save its email settings. Body { displayName,
+// email, host, port, sslMode: "explicit" | "implicit", username, password }.
+// A blank password keeps the saved one (not when the server or username changed).
+router.put("/vendors/:id/email", CREATE, async (req, res) => {
+  try {
+    if (!ObjectId.isValid(req.params.id)) return res.status(400).json({ success: false, message: "Bad id" });
+    const db = await connectToDatabase();
+    const col = db.collection(VENDORS);
+    const doc = await col.findOne({ _id: new ObjectId(req.params.id) }, { projection: { name: 1, emailSettings: 1 } });
+    if (!doc) return res.status(404).json({ success: false, message: "Vendor not found" });
+    const r = vendorMail.settingsFrom(req.body, doc.emailSettings);
+    if (r.error) return res.status(400).json({ success: false, message: r.error });
+    const now = new Date();
+    const settings = { ...r.settings, updatedAt: now, updatedBy: (req.user && req.user.username) || "" };
+    await col.updateOne({ _id: doc._id }, { $set: { emailSettings: settings, listed: true, updatedAt: now } });
+    return res.json({ success: true, mail: vendorMail.view(settings) });
+  } catch (e) {
+    console.error("InFlow vendor email settings error:", e && e.message);
+    return res.status(500).json({ success: false, message: "Failed to save the email settings" });
+  }
+});
+
+// POST /inflow/vendors/:id/email/test → check the saved settings. Body {} signs
+// in to the mail server and sends nothing; { to } sends a short test email.
+// Answers 200 either way: { ok, message, mail } (the result is kept on the vendor).
+router.post("/vendors/:id/email/test", CREATE, async (req, res) => {
+  try {
+    if (!ObjectId.isValid(req.params.id)) return res.status(400).json({ success: false, message: "Bad id" });
+    const db = await connectToDatabase();
+    const col = db.collection(VENDORS);
+    const doc = await col.findOne({ _id: new ObjectId(req.params.id) }, { projection: { name: 1, emailSettings: 1 } });
+    if (!doc) return res.status(404).json({ success: false, message: "Vendor not found" });
+    const s = doc.emailSettings;
+    if (!vendorMail.view(s).ready) return res.status(400).json({ success: false, message: "Save the email settings first" });
+    const to = vendorMail.addressList(req.body && req.body.to, 3);
+    if (to.error) return res.status(400).json({ success: false, message: to.error });
+    const sendTo = to.list.join(", ");
+    const by = (req.user && req.user.username) || "";
+    const now = new Date();
+    let ok = true;
+    let message = "";
+    try {
+      if (sendTo) {
+        await vendorMail.send(
+          s,
+          {
+            to: sendTo,
+            subject: "Test email — " + (s.displayName || doc.name),
+            text:
+              "This is a test from the iMobile Dashboard.\n\n" +
+              "It was sent with the email settings of the vendor \"" + doc.name + "\", so invoices of its orders can be emailed from " + s.email + ".\n\n" +
+              "Nothing needs to be done with this message.",
+          },
+          doc.name,
+        );
+        message = "Test email sent to " + sendTo;
+      } else {
+        await vendorMail.verify(s);
+        message = "Signed in to " + s.host + " as " + s.username;
+      }
+    } catch (e) {
+      ok = false;
+      message = vendorMail.errorMessage(e, s);
+      console.warn("InFlow vendor email test failed:", JSON.stringify(doc.name), (e && e.code) || "", message);
+    }
+    const set = { "emailSettings.testedAt": now, "emailSettings.testOk": ok, "emailSettings.testedBy": by };
+    const update = ok
+      ? { $set: set, $unset: { "emailSettings.testError": "" } }
+      : { $set: { ...set, "emailSettings.testError": message } };
+    await col.updateOne({ _id: doc._id }, update);
+    const after = { ...s, testedAt: now, testOk: ok, testError: ok ? "" : message };
+    return res.json({ success: true, ok, sent: ok && !!sendTo, to: sendTo, message, mail: vendorMail.view(after) });
+  } catch (e) {
+    console.error("InFlow vendor email test error:", e && e.message);
+    return res.status(500).json({ success: false, message: "Failed to check the email settings" });
+  }
+});
+
+// DELETE /inflow/vendors/:id/email → remove its email settings (password included).
+router.delete("/vendors/:id/email", CREATE, async (req, res) => {
+  try {
+    if (!ObjectId.isValid(req.params.id)) return res.status(400).json({ success: false, message: "Bad id" });
+    const db = await connectToDatabase();
+    const r = await db
+      .collection(VENDORS)
+      .updateOne({ _id: new ObjectId(req.params.id) }, { $unset: { emailSettings: "" }, $set: { updatedAt: new Date() } });
+    if (!r.matchedCount) return res.status(404).json({ success: false, message: "Vendor not found" });
+    console.log("InFlow vendor email settings removed:", req.params.id, "by", (req.user && req.user.username) || "?");
+    return res.json({ success: true, mail: vendorMail.view(null) });
+  } catch (e) {
+    console.error("InFlow vendor email remove error:", e && e.message);
+    return res.status(500).json({ success: false, message: "Failed to remove the email settings" });
+  }
+});
+
+// GET /inflow/salesorders/:id/email → what the Email Invoice dialog starts
+// with: the account it goes from, the customer's address, subject, message,
+// the PDF's name and the emails already sent for this order.
+router.get("/salesorders/:id/email", EMAIL_INVOICE, async (req, res) => {
+  try {
+    if (!ObjectId.isValid(req.params.id)) return res.status(400).json({ success: false, message: "Bad id" });
+    const db = await connectToDatabase();
+    const order = await db
+      .collection(ORDERS)
+      .findOne({ _id: new ObjectId(req.params.id) }, { projection: { lineItems: 0, payments: 0 } });
+    if (!order) return res.status(404).json({ success: false, message: "Not found" });
+    const [vendor, customer] = await Promise.all([mailVendorOf(db, order), mailCustomerOf(db, order)]);
+    const m = vendorMail.view(vendor && vendor.emailSettings);
+    const to = String((customer && customer.email) || "").trim();
+    return res.json({
+      success: true,
+      from: {
+        vendor: (vendor && vendor.name) || order.vendor || "",
+        displayName: m.displayName || (vendor && vendor.name) || order.vendor || "",
+        email: m.email,
+        ready: m.ready,
+        reason: mailNotReadyReason(order, vendor),
+      },
+      to,
+      customerHasEmail: !!to,
+      ...invoiceEmailDraft(order, vendor, customer),
+      source: order.invoiceUrl ? "inflow" : "generated",
+      creditNote: num(order.totalAmount) < 0,
+      log: (Array.isArray(order.emailLog) ? order.emailLog : []).slice(-5).reverse(),
+    });
+  } catch (e) {
+    console.error("InFlow order email draft error:", e && e.message);
+    return res.status(500).json({ success: false, message: "Failed to prepare the email" });
+  }
+});
+
+// POST /inflow/salesorders/:id/email → email the invoice to the customer from
+// its vendor's account. Body { to, cc, subject, body, pdfBase64 } — pdfBase64
+// only for an order without an InFlow PDF (the browser's drawn invoice).
+router.post("/salesorders/:id/email", EMAIL_INVOICE, async (req, res) => {
+  try {
+    if (!ObjectId.isValid(req.params.id)) return res.status(400).json({ success: false, message: "Bad id" });
+    const b = req.body || {};
+    const to = vendorMail.addressList(b.to, 10);
+    if (to.error) return res.status(400).json({ success: false, message: "To: " + to.error });
+    if (!to.list.length) return res.status(400).json({ success: false, message: "Enter the customer's email address" });
+    const cc = vendorMail.addressList(b.cc, 10);
+    if (cc.error) return res.status(400).json({ success: false, message: "CC: " + cc.error });
+    const subject = String(b.subject || "").replace(/[\r\n]+/g, " ").trim().slice(0, 200);
+    if (!subject) return res.status(400).json({ success: false, message: "The email needs a subject" });
+    const text = String(b.body || "").slice(0, 10000);
+    if (!text.trim()) return res.status(400).json({ success: false, message: "The email needs a message" });
+
+    const db = await connectToDatabase();
+    const _id = new ObjectId(req.params.id);
+    const order = await db.collection(ORDERS).findOne({ _id }, { projection: { lineItems: 0, payments: 0, emailLog: 0 } });
+    if (!order) return res.status(404).json({ success: false, message: "Not found" });
+    const [vendor, customer] = await Promise.all([mailVendorOf(db, order), mailCustomerOf(db, order)]);
+    const reason = mailNotReadyReason(order, vendor);
+    if (reason) return res.status(409).json({ success: false, message: reason });
+    const settings = vendor.emailSettings;
+
+    // the PDF: InFlow's own, else the one the browser drew
+    let pdf;
+    if (order.invoiceUrl) {
+      try {
+        pdf = await fetchInvoicePdf(withPdf({ invoiceUrl: order.invoiceUrl }).invoicePdfUrl);
+      } catch (e) {
+        if (!e || !e.pdf) throw e;
+        return res.status(502).json({ success: false, message: e.message });
+      }
+    } else {
+      const raw = String(b.pdfBase64 || "");
+      const comma = raw.indexOf(",");
+      const base64 = raw.startsWith("data:") && comma !== -1 ? raw.slice(comma + 1) : raw;
+      if (!base64) return res.status(400).json({ success: false, message: "The invoice PDF is missing" });
+      pdf = Buffer.from(base64, "base64");
+    }
+    if (pdf.length > MAX_INVOICE_PDF) return res.status(400).json({ success: false, message: "The invoice PDF is too large to email" });
+    if (pdf.subarray(0, 5).toString("latin1") !== "%PDF-") {
+      return res.status(400).json({ success: false, message: "The invoice file is not a PDF" });
+    }
+
+    const fileName = invoiceEmailDraft(order, vendor, customer).fileName;
+    let info;
+    try {
+      info = await vendorMail.send(
+        settings,
+        {
+          to: to.list.join(", "),
+          cc: cc.list.length ? cc.list.join(", ") : undefined,
+          subject,
+          text,
+          attachments: [{ filename: fileName, content: pdf, contentType: "application/pdf" }],
+        },
+        vendor.name,
+      );
+    } catch (e) {
+      const message = vendorMail.errorMessage(e, settings);
+      console.warn("InFlow invoice email failed:", order.invoiceNumber, (e && e.code) || "", message);
+      return res.status(502).json({ success: false, message: "The email was not sent — " + message });
+    }
+
+    const entry = {
+      at: new Date(),
+      by: (req.user && req.user.username) || "",
+      from: settings.email,
+      to: to.list.join(", "),
+      cc: cc.list.join(", "),
+      subject,
+      fileName,
+      messageId: (info && info.messageId) || "",
+    };
+    await db.collection(ORDERS).updateOne(
+      { _id },
+      { $push: { emailLog: { $each: [entry], $slice: -50 } }, $set: { emailedAt: entry.at, emailedTo: entry.to } },
+    );
+    return res.json({ success: true, sent: entry });
+  } catch (e) {
+    console.error("InFlow invoice email error:", e && e.message);
+    return res.status(500).json({ success: false, message: "Failed to email the invoice" });
   }
 });
 
@@ -1163,14 +2815,17 @@ router.delete("/customers/:name/portal/users/:userId", PORTAL, async (req, res) 
 
 // ── Customer statement ──────────────────────────────────────────────
 // Build { summary, orders } for one customer name.
-async function buildStatement(db, name) {
+// An Uninvoiced order (2026-12-30) is not money yet: it never counts in the
+// sums, and the customer's own statement (portal: true) leaves it out — its
+// dispatch still shows under the customer's dispatch list.
+async function buildStatement(db, name, opts = {}) {
   const orders = await db
     .collection(ORDERS)
     .aggregate([
-      { $match: { customerName: name } },
+      { $match: { customerName: name, ...(opts.portal ? { uninvoiced: { $ne: true } } : {}) } },
       { $addFields: DERIVED },
       { $sort: { invoiceDate: -1, _id: -1 } },
-      { $project: { payments: 0, lineItems: 0 } },
+      { $project: { payments: 0, lineItems: 0, emailLog: 0, emailedAt: 0, emailedTo: 0 } },
     ])
     .toArray();
   orders.forEach(withPdf);
@@ -1179,6 +2834,7 @@ async function buildStatement(db, name) {
   await attachDispatchState(db, orders);
   let invoiced = 0, credits = 0, paid = 0, totalAmount = 0;
   orders.forEach((o) => {
+    if (o.uninvoiced === true) return;
     const t = num(o.totalAmount);
     totalAmount += t;
     paid += num(o.paidAmount);
@@ -1196,7 +2852,7 @@ router.get("/statement", STATEMENT, async (req, res) => {
     const name = req.user && req.user.inflowCustomerName;
     if (!name) return res.json({ success: true, customerName: null, summary: {}, orders: [] });
     const db = await connectToDatabase();
-    const { orders, summary } = await buildStatement(db, name);
+    const { orders, summary } = await buildStatement(db, name, { portal: true });
     return res.json({ success: true, customerName: name, summary, orders });
   } catch (e) {
     console.error("InFlow statement error:", e);
@@ -1387,6 +3043,84 @@ router.get("/customers/:name/statement", VIEW_CUSTOMERS, async (req, res) => {
   }
 });
 
+// A NAMED customer's payments, for the Customer page's Payment Detail tab
+// (2026-12-29): one row per payment recorded on its orders — cash, or a
+// credit note applied — newest first, and the credit it can still use: each
+// credit note's unapplied part plus any overpaid invoice, which is what the
+// list's Available Credit adds up.
+router.get("/customers/:name/payments", VIEW_CUSTOMERS, async (req, res) => {
+  try {
+    const name = String(req.params.name || "").trim();
+    if (!name) return res.status(400).json({ success: false, message: "Customer required" });
+    const db = await connectToDatabase();
+    const orders = await db
+      .collection(ORDERS)
+      .find(
+        { customerName: name },
+        { projection: { invoiceNumber: 1, vendor: 1, invoiceDate: 1, invoiceDateRaw: 1, totalAmount: 1, paidAmount: 1, payments: 1 } },
+      )
+      .toArray();
+    const payments = [];
+    const credits = [];
+    let cash = 0, creditApplied = 0, availableCredit = 0;
+    for (const o of orders) {
+      for (const p of Array.isArray(o.payments) ? o.payments : []) {
+        if (!p) continue;
+        const amount = num(p.amount);
+        const isCredit = p.method === "credit";
+        if (isCredit) creditApplied += amount;
+        else cash += amount;
+        payments.push({
+          _id: p._id,
+          orderId: o._id,
+          invoiceNumber: o.invoiceNumber || "",
+          vendor: o.vendor || "",
+          date: p.date || p.recordedAt || null,
+          amount,
+          method: isCredit ? "credit" : "cash",
+          creditNoteNumber: isCredit ? p.creditNoteNumber || "" : "",
+          note: p.note || "",
+          recordedBy: p.recordedBy || "",
+          recordedAt: p.recordedAt || null,
+        });
+      }
+      const total = num(o.totalAmount);
+      const left = round2(num(o.paidAmount) - total);
+      if (left > 0) {
+        availableCredit += left;
+        credits.push({
+          orderId: o._id,
+          invoiceNumber: o.invoiceNumber || "",
+          invoiceDate: o.invoiceDate || null,
+          invoiceDateRaw: o.invoiceDateRaw || null,
+          isCreditNote: total < 0,
+          totalAmount: total,
+          used: total < 0 ? round2(-total - left) : 0,
+          available: left,
+        });
+      }
+    }
+    const time = (d) => (d ? new Date(d).getTime() || 0 : 0);
+    payments.sort((a, b) => time(b.date) - time(a.date) || time(b.recordedAt) - time(a.recordedAt));
+    credits.sort((a, b) => time(b.invoiceDate) - time(a.invoiceDate));
+    return res.json({
+      success: true,
+      customerName: name,
+      summary: {
+        count: payments.length,
+        cash: round2(cash),
+        creditApplied: round2(creditApplied),
+        availableCredit: round2(availableCredit),
+      },
+      payments,
+      credits,
+    });
+  } catch (e) {
+    console.error("InFlow customer payments error:", e);
+    return res.status(500).json({ success: false, message: "Failed to load payments" });
+  }
+});
+
 // GET /inflow/statement/order/:id/dispatch → the dispatch record linked to
 // one of the customer's OWN orders (scoped by their customer name), for the
 // portal's Dispatch Status dialog. Internal fields (who packed it, mapping
@@ -1448,9 +3182,9 @@ router.get("/statement/order/:id", STATEMENT, async (req, res) => {
     const [order] = await db
       .collection(ORDERS)
       .aggregate([
-        { $match: { _id: new ObjectId(req.params.id), customerName: name } },
+        { $match: { _id: new ObjectId(req.params.id), customerName: name, uninvoiced: { $ne: true } } },
         { $addFields: DERIVED },
-        { $project: { payments: 0 } },
+        { $project: { payments: 0, emailLog: 0, emailedAt: 0, emailedTo: 0, lineEdits: 0 } },
       ])
       .toArray();
     if (!order) return res.status(404).json({ success: false, message: "Not found" });
@@ -1551,6 +3285,7 @@ router.get("/dispatch", VIEW_ORDERS, async (req, res) => {
       match.$or = [
         { invoiceNumber: rx },
         { linkedInvoiceNumber: rx },
+        { linkedCustomNumber: rx },
         { customerName: rx },
         { "lineItems.imbSku": rx },
         { "lineItems.sku": rx },
@@ -1769,16 +3504,25 @@ router.post("/dispatch/:id/line-sku", VIEW_ORDERS, async (req, res) => {
     const _id = new ObjectId(req.params.id);
     const doc = await db
       .collection(DISPATCH_UPLOADS)
-      .findOne({ _id }, { projection: { lineItems: 1 } });
+      .findOne({ _id }, { projection: { lineItems: 1, linkedOrderId: 1 } });
     if (!doc) return res.status(404).json({ success: false, message: "Not found" });
     if (!Array.isArray(doc.lineItems) || lineIndex >= doc.lineItems.length) {
       return res.status(400).json({ success: false, message: "Line item not found" });
     }
 
+    const now = new Date();
     await db.collection(DISPATCH_UPLOADS).updateOne(
       { _id },
-      { $set: { [`lineItems.${lineIndex}.imbSku`]: sku, updatedAt: new Date() } },
+      { $set: { [`lineItems.${lineIndex}.imbSku`]: sku, updatedAt: now } },
     );
+    // the same line of its sales order keeps the same SKU (2026-12-30)
+    const lineId = doc.lineItems[lineIndex] && doc.lineItems[lineIndex].lineId;
+    if (lineId && doc.linkedOrderId) {
+      await db.collection(ORDERS).updateOne(
+        { _id: doc.linkedOrderId, "lineItems.lineId": lineId },
+        { $set: { "lineItems.$.imbSku": sku, updatedAt: now } },
+      );
+    }
     return res.json({ success: true });
   } catch (e) {
     console.error("InFlow dispatch line-sku error:", e);
@@ -1877,6 +3621,9 @@ async function createDispatchAdjustment(record, batch) {
   }
 }
 
+// tests: a stand-in, so no test ever reaches Zoho (router.__setDispatchAdjust)
+let dispatchAdjust = createDispatchAdjustment;
+
 // ── POST /inflow/dispatch/:id/batch ─────────────────────────────────
 // Record one warehouse dispatch batch (scanned picks). Body: { lines:
 // [{ lineIndex, qty }], type? } — type "manual" targets an uploaded
@@ -1908,7 +3655,7 @@ router.post("/dispatch/:id/batch", VIEW_ORDERS, async (req, res) => {
     const _id = new ObjectId(req.params.id);
     const doc = await db
       .collection(coll)
-      .findOne({ _id }, { projection: { lineItems: 1, dispatchBatches: 1, invoiceNumber: 1, closed: 1 } });
+      .findOne({ _id }, { projection: { lineItems: 1, dispatchBatches: 1, invoiceNumber: 1, closed: 1, updatedAt: 1 } });
     if (!doc) return res.status(404).json({ success: false, message: "Not found" });
     if (doc.closed) return res.status(400).json({ success: false, message: CLOSED_MSG });
     const items = Array.isArray(doc.lineItems) ? doc.lineItems : [];
@@ -1918,8 +3665,8 @@ router.post("/dispatch/:id/batch", VIEW_ORDERS, async (req, res) => {
     const batchLines = [];
     for (const [idx, qty] of qtyByIndex) {
       const li = items[idx];
-      if (!li) {
-        return res.status(400).json({ success: false, message: `Line ${idx + 1} not found` });
+      if (!li || li.removed) {
+        return res.status(400).json({ success: false, message: `Line ${idx + 1} is not on the order any more — reopen the record` });
       }
       const next = (Number(li.dispatchedQty) || 0) + qty;
       if (Number(li.quantity) > 0 && next > Number(li.quantity)) {
@@ -1955,12 +3702,19 @@ router.post("/dispatch/:id/batch", VIEW_ORDERS, async (req, res) => {
       lines: batchLines,
     };
 
-    await db.collection(coll).updateOne({ _id }, { $set: set, $push: { dispatchBatches: batch } });
+    // Only on the record as it was read (2026-12-30): a PDA pick or an order
+    // edit that landed in between has changed the counts this was built on.
+    const saved = await db
+      .collection(coll)
+      .updateOne({ _id, updatedAt: doc.updatedAt == null ? null : doc.updatedAt }, { $set: set, $push: { dispatchBatches: batch } });
+    if (!saved.matchedCount) {
+      return res.status(409).json({ success: false, message: RECORD_CHANGED_MSG });
+    }
 
     // Deduct the dispatched units from Zoho Inventory. Done AFTER the batch
     // is safely stored so a Zoho failure can't lose the warehouse's work —
     // the outcome is written back onto the batch either way.
-    const adj = await createDispatchAdjustment(doc, batch);
+    const adj = await dispatchAdjust(doc, batch);
     const adjSet = {};
     if (adj.id) {
       adjSet[`dispatchBatches.$[b].inventoryAdjustmentId`] = adj.id;
@@ -2037,7 +3791,7 @@ router.put("/dispatch/:id/batch/:batchNo", VIEW_ORDERS, async (req, res) => {
     const _id = new ObjectId(req.params.id);
     const doc = await db
       .collection(coll)
-      .findOne({ _id }, { projection: { lineItems: 1, dispatchBatches: 1 } });
+      .findOne({ _id }, { projection: { lineItems: 1, dispatchBatches: 1, updatedAt: 1 } });
     if (!doc) return res.status(404).json({ success: false, message: "Not found" });
     const batches = Array.isArray(doc.dispatchBatches) ? doc.dispatchBatches : [];
     const bIdx = batches.findIndex((b) => b && Number(b.batchNo) === batchNo);
@@ -2045,6 +3799,16 @@ router.put("/dispatch/:id/batch/:batchNo", VIEW_ORDERS, async (req, res) => {
       return res.status(404).json({ success: false, message: "Batch not found" });
     }
     const batch = batches[bIdx];
+    // A batch a PDA pick made (2026-12-30) holds what that pick counted, and
+    // its stock left Zoho with the pick: its quantities change by picking
+    // again. Its tracking number is still set here.
+    if (batch.pick && qtyByIndex.size) {
+      return res.status(400).json({
+        success: false,
+        message: "This batch was made by a pick on the PDA — correct it with Pick again (Picking page or Pick Records)",
+      });
+    }
+    const guard = { _id, updatedAt: doc.updatedAt == null ? null : doc.updatedAt };
     const items = Array.isArray(doc.lineItems) ? doc.lineItems : [];
 
     const now = new Date();
@@ -2091,11 +3855,13 @@ router.put("/dispatch/:id/batch/:batchNo", VIEW_ORDERS, async (req, res) => {
         set[`dispatchBatches.${bIdx}.tracking`] =
           String(req.body.tracking || "").trim().slice(0, 100);
       }
-      await db.collection(coll).updateOne({ _id }, { $set: set });
+      const w = await db.collection(coll).updateOne(guard, { $set: set });
+      if (!w.matchedCount) return res.status(409).json({ success: false, message: RECORD_CHANGED_MSG });
     } else {
       // Every line zeroed — the batch itself goes away. Two steps because
       // $pull can't run alongside a positional $set on the same array.
-      await db.collection(coll).updateOne({ _id }, { $set: set });
+      const w = await db.collection(coll).updateOne(guard, { $set: set });
+      if (!w.matchedCount) return res.status(409).json({ success: false, message: RECORD_CHANGED_MSG });
       await db
         .collection(coll)
         .updateOne({ _id }, { $pull: { dispatchBatches: { batchNo } } });
@@ -2319,7 +4085,9 @@ router.get("/salesorders/:id/dispatch", VIEW_ORDERS, async (req, res) => {
       .findOne({ linkedOrderId: new ObjectId(req.params.id) });
     if (!rec) return res.json({ success: true, dispatch: null });
 
-    const items = Array.isArray(rec.lineItems) ? rec.lineItems : [];
+    // read-only here: the lines taken off the order since are left out
+    const items = liveLines(rec.lineItems);
+    rec.lineItems = items;
     const orderedQty = items.reduce((s, li) => s + num(li && li.quantity), 0);
     const dispatchedQty = items.reduce((s, li) => s + num(li && li.dispatchedQty), 0);
     rec.orderedQty = orderedQty;
@@ -2330,6 +4098,83 @@ router.get("/salesorders/:id/dispatch", VIEW_ORDERS, async (req, res) => {
   } catch (e) {
     console.error("InFlow order dispatch lookup error:", e);
     return res.status(500).json({ success: false, message: "Failed to load dispatch status" });
+  }
+});
+
+// ── GET /inflow/salesorders/:id/pick-sheet ──────────────────────────
+// What the printed pick sheet of an order shows (2026-12-30, the Print
+// action on Sales Orders): the lines of its dispatch record still on the
+// order, each with what is ordered / already dispatched / left to pick and
+// its shelf location from the stock register, in shelf order. No prices.
+// The sheet's barcode is the order number: scanned on the Picking page
+// (InFlow) it opens this order there.
+router.get("/salesorders/:id/pick-sheet", VIEW_ORDERS, async (req, res) => {
+  try {
+    if (!ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ success: false, message: "Bad id" });
+    }
+    const db = await connectToDatabase();
+    const _id = new ObjectId(req.params.id);
+    const order = await db
+      .collection(ORDERS)
+      .findOne({ _id }, { projection: { invoiceNumber: 1, customNumber: 1, customerName: 1, invoiceDate: 1, invoiceDateRaw: 1, uninvoiced: 1 } });
+    if (!order) return res.status(404).json({ success: false, message: "Order not found" });
+    const rec = await db.collection(DISPATCH_UPLOADS).findOne({ linkedOrderId: _id });
+    if (!rec) {
+      return res.status(400).json({ success: false, message: "This order has no dispatch record yet — create it on the order's Dispatch tab first" });
+    }
+    const items = Array.isArray(rec.lineItems) ? rec.lineItems : [];
+    const skus = [...new Set(items.filter((li) => li && !li.removed).map((li) => String(li.imbSku || "").trim()).filter(Boolean))];
+    const reg = skus.length
+      ? await db
+          .collection(STOCK_ITEMS)
+          .find({ sku: { $in: skus } }, { projection: { sku: 1, location: 1 }, collation: { locale: "en", strength: 2 } })
+          .toArray()
+      : [];
+    const locOf = new Map(reg.map((r) => [String(r.sku).toUpperCase(), String(r.location == null ? "" : r.location).replace(/\s+/g, " ").trim()]));
+    const lines = [];
+    items.forEach((li, idx) => {
+      if (!li || li.removed) return;
+      const ordered = Math.max(0, num(li.quantity));
+      const dispatched = Math.max(0, num(li.dispatchedQty));
+      const location = locOf.get(String(li.imbSku || "").trim().toUpperCase()) || "";
+      lines.push({
+        lineIndex: idx,
+        sku: li.imbSku || "",
+        barcode: li.sku || "",
+        description: li.description || "",
+        ordered,
+        dispatched,
+        toPick: Math.max(0, ordered - dispatched),
+        location,
+        bin: binOf(location),
+        order: idx,
+      });
+    });
+    sortByShelf(lines);
+    lines.forEach((l) => { delete l.order; });
+    const sum = (f) => lines.reduce((s, l) => s + l[f], 0);
+    return res.json({
+      success: true,
+      sheet: {
+        orderId: String(order._id),
+        // the barcode on the sheet: the order's system number
+        invoiceNumber: order.invoiceNumber,
+        customNumber: order.customNumber || "",
+        customerName: order.customerName || rec.customerName || "",
+        orderDate: order.invoiceDate || null,
+        orderDateRaw: order.invoiceDateRaw || "",
+        dispatchId: String(rec._id),
+        // only a record made from its order is picked on the PDA into batches
+        fromOrder: rec.fromOrder === true,
+        closed: !!rec.closed,
+        lines,
+        totals: { lines: lines.length, ordered: sum("ordered"), dispatched: sum("dispatched"), toPick: sum("toPick") },
+      },
+    });
+  } catch (e) {
+    console.error("InFlow pick sheet error:", e);
+    return res.status(500).json({ success: false, message: "Failed to load the pick sheet" });
   }
 });
 
@@ -2481,7 +4326,7 @@ router.get("/dispatch/manual", VIEW_ORDERS, async (req, res) => {
     const search = String(req.query.search || "").trim();
     if (search) {
       const rx = new RegExp(escapeRegex(search), "i");
-      match.$or = [{ invoiceNumber: rx }, { "lineItems.imbSku": rx }, { "lineItems.sku": rx }];
+      match.$or = [{ invoiceNumber: rx }, { linkedInvoiceNumber: rx }, { linkedCustomNumber: rx }, { "lineItems.imbSku": rx }, { "lineItems.sku": rx }];
     }
     const rows = await db
       .collection(DISPATCH_UPLOADS)
@@ -2508,13 +4353,15 @@ router.get("/dispatch/manual", VIEW_ORDERS, async (req, res) => {
 });
 
 // ── POST /inflow/dispatch/manual ────────────────────────────────────
-// Create a dispatch record from an uploaded Excel list. The invoice number
-// is typed by the user; rows are { barcode?, sku?, description, quantity }
-// where sku is the real iMobile warehouse SKU. SKU is OPTIONAL — a row
-// with only a barcode creates an unmapped line (auto-filled from an
-// existing mapping when one is known) plus a PENDING SKU Mapping entry;
-// staff map it later on the SKU Mapping page or in the dispatch dialog.
-// The record can be linked to a real sales order later.
+// Create the dispatch record of a sales order (Sales Orders → Dispatch →
+// Create, for an order that has none — one from the office InFlow; an
+// order made with New Order gets its record by itself). Body: { orderId,
+// invoiceNumber, rows: [{ barcode?, sku?, description, quantity }] } where
+// sku is the real iMobile warehouse SKU. SKU is OPTIONAL — a row with only
+// a barcode creates an unmapped line (auto-filled from an existing mapping
+// when one is known) plus a PENDING SKU Mapping entry; staff map it later
+// on the SKU Mapping page or in the dispatch dialog. Since 2026-12-30 a
+// record is always made FROM an order (orderId is required, one per order).
 router.post("/dispatch/manual", VIEW_ORDERS, async (req, res) => {
   try {
     const invoiceNumber = String((req.body && req.body.invoiceNumber) || "").trim();
@@ -2580,37 +4427,58 @@ router.post("/dispatch/manual", VIEW_ORDERS, async (req, res) => {
       }
     }
 
-    // Optional: link the record to a sales order right at upload time.
-    let linked = { linkedOrderId: null, linkedInvoiceNumber: null };
-    let orderCustomer = null;
+    // The sales order this record is for (2026-12-30): every dispatch record
+    // comes from an order — there is no record on its own any more.
     const rawOrderId = req.body && req.body.orderId;
-    if (rawOrderId) {
-      if (!ObjectId.isValid(rawOrderId)) {
-        return res.status(400).json({ success: false, message: "Bad order id" });
-      }
-      const order = await db
-        .collection(ORDERS)
-        .findOne(
-          { _id: new ObjectId(rawOrderId) },
-          { projection: { invoiceNumber: 1, customerName: 1, customerId: 1 } },
-        );
-      if (!order) {
-        return res.status(404).json({ success: false, message: "Sales order not found" });
-      }
-      linked = {
-        linkedOrderId: order._id,
-        linkedInvoiceNumber: order.invoiceNumber || null,
-        linkedAt: now,
-        linkedBy: (req.user && req.user.username) || null,
-      };
-      orderCustomer = { customerId: order.customerId || null, customerName: order.customerName || null };
+    if (!rawOrderId) {
+      return res.status(400).json({
+        success: false,
+        message: "Create the sales order first — a dispatch record is made from its order",
+      });
+    }
+    if (!ObjectId.isValid(rawOrderId)) {
+      return res.status(400).json({ success: false, message: "Bad order id" });
+    }
+    const order = await db
+      .collection(ORDERS)
+      .findOne(
+        { _id: new ObjectId(rawOrderId) },
+        { projection: { invoiceNumber: 1, customNumber: 1, customerName: 1, customerId: 1, lineItems: 1 } },
+      );
+    if (!order) {
+      return res.status(404).json({ success: false, message: "Sales order not found" });
+    }
+    const had = await db
+      .collection(DISPATCH_UPLOADS)
+      .findOne({ linkedOrderId: order._id }, { projection: { _id: 1 } });
+    if (had) {
+      return res.status(409).json({
+        success: false,
+        message: `Order ${order.invoiceNumber || ""} already has a dispatch record`,
+      });
+    }
+    const by = (req.user && req.user.username) || null;
+    const linked = {
+      linkedOrderId: order._id,
+      linkedInvoiceNumber: order.invoiceNumber || null,
+      linkedCustomNumber: order.customNumber || null,
+      linkedAt: now,
+      linkedBy: by,
+    };
+    // Rows that are the order's own lines, in its order (what Sales Orders →
+    // Create sends): each takes its order line's id, so the record can
+    // follow the order when its lines are changed later.
+    const own = (order.lineItems || []).filter((li) => li && num(li.quantity) > 0);
+    if (
+      own.length === lineItems.length &&
+      own.every((li, i) => li.lineId && String(li.sku || "").trim() === lineItems[i].sku && num(li.quantity) === lineItems[i].quantity)
+    ) {
+      lineItems.forEach((li, i) => { li.lineId = own[i].lineId; });
     }
 
-    // Optional: link a customer directly — used when the dispatch list is
-    // uploaded BEFORE the invoice exists, so the customer's portal login
-    // can already see the dispatch status. An explicitly picked customer
-    // wins; otherwise a linked order's customer is adopted.
-    let customer = { customerId: null, customerName: null };
+    // An explicitly picked customer wins; otherwise the order's customer —
+    // it is what puts the record on that customer's portal view.
+    let customer = { customerId: order.customerId || null, customerName: order.customerName || null };
     const rawCustomerName = String((req.body && req.body.customerName) || "").trim();
     if (rawCustomerName) {
       const cust = await db
@@ -2620,8 +4488,6 @@ router.post("/dispatch/manual", VIEW_ORDERS, async (req, res) => {
         return res.status(404).json({ success: false, message: "Customer not found" });
       }
       customer = { customerId: cust._id, customerName: cust.name };
-    } else if (orderCustomer) {
-      customer = orderCustomer;
     }
 
     // Oscar Mobile's faulty-item labels carry a return code of the form
@@ -2633,70 +4499,17 @@ router.post("/dispatch/manual", VIEW_ORDERS, async (req, res) => {
     const doc = {
       invoiceNumber,
       source: "upload",
+      fromOrder: true,
       lineItems,
       ...linked,
       ...customer,
       faultyCodePrefix,
       createdAt: now,
-      createdBy: (req.user && req.user.username) || null,
+      createdBy: by,
       updatedAt: now,
     };
     const r = await db.collection(DISPATCH_UPLOADS).insertOne(doc);
-
-    // Every uploaded row that carries a barcode also feeds the global SKU
-    // Mapping list. Rows WITH a SKU upsert a matched mapping (last upload
-    // wins); rows WITHOUT one create a PENDING entry only if the barcode
-    // is new — an existing matched mapping is never downgraded. Existing
-    // sales orders are NEVER retro-applied.
-    const mapByBarcode = new Map();
-    for (const li of lineItems) {
-      if (li.sku) mapByBarcode.set(li.sku, { sku: li.imbSku, description: li.description });
-    }
-    const by = (req.user && req.user.username) || null;
-    const matched = [...mapByBarcode].filter(([, m]) => m.sku);
-    const pendingRows = [...mapByBarcode].filter(([, m]) => !m.sku);
-    let mappingsSaved = 0;
-    let pendingSaved = 0;
-    if (matched.length) {
-      await db.collection(SKU_MAP).bulkWrite(
-        matched.map(([barcode, m]) => ({
-          updateOne: {
-            filter: { barcode },
-            update: {
-              $set: { sku: m.sku, description: m.description, updatedAt: now, updatedBy: by },
-              $setOnInsert: { barcode, createdAt: now },
-            },
-            upsert: true,
-          },
-        })),
-        { ordered: false },
-      );
-      mappingsSaved = matched.length;
-      // Other dispatch records with the same barcodes pick the SKUs up too.
-      await applySkuMappingsToUploads(db, matched.map(([barcode, m]) => ({ barcode, sku: m.sku })));
-    }
-    if (pendingRows.length) {
-      const pr = await db.collection(SKU_MAP).bulkWrite(
-        pendingRows.map(([barcode, m]) => ({
-          updateOne: {
-            filter: { barcode },
-            update: {
-              $setOnInsert: {
-                barcode,
-                sku: "",
-                description: m.description,
-                createdAt: now,
-                updatedAt: now,
-                updatedBy: by,
-              },
-            },
-            upsert: true,
-          },
-        })),
-        { ordered: false },
-      );
-      pendingSaved = pr.upsertedCount || 0;
-    }
+    const fed = await feedSkuMap(db, lineItems, by, now);
 
     return res.json({
       success: true,
@@ -2704,14 +4517,142 @@ router.post("/dispatch/manual", VIEW_ORDERS, async (req, res) => {
       lines: lineItems.length,
       unmappedLines: lineItems.filter((li) => !li.imbSku).length,
       skipped,
-      mappingsSaved,
-      pendingSaved,
+      mappingsSaved: fed.mappingsSaved,
+      pendingSaved: fed.pendingSaved,
       linkedInvoiceNumber: linked.linkedInvoiceNumber,
       customerName: customer.customerName,
     });
   } catch (e) {
+    // the one-record-per-order index: someone made it at the same moment
+    if (e && e.code === 11000) {
+      return res.status(409).json({ success: false, message: "That order already has a dispatch record" });
+    }
     console.error("InFlow dispatch upload error:", e);
     return res.status(500).json({ success: false, message: "Failed to create dispatch record" });
+  }
+});
+
+// ── POST /inflow/dispatch/manual/:id/order ──────────────────────────
+// An OLD record without a sales order (made before 2026-12-30) gets one: an
+// Uninvoiced order with the record's lines at price 0, for the admin to
+// price later. Body: { customerName?, vendor, customNumber? } — the customer
+// defaults to the record's. The order gets the next ISO- number like any
+// order (2026-12-30); the record's title becomes its custom number unless
+// another (or none: "") is given.
+router.post("/dispatch/manual/:id/order", CREATE, async (req, res) => {
+  try {
+    if (!ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ success: false, message: "Bad id" });
+    }
+    const b = req.body || {};
+    const db = await connectToDatabase();
+    await ensureOrderIndexes(db);
+    const _id = new ObjectId(req.params.id);
+    const rec = await db.collection(DISPATCH_UPLOADS).findOne({ _id });
+    if (!rec) return res.status(404).json({ success: false, message: "Dispatch record not found" });
+    if (rec.linkedOrderId) {
+      return res.status(409).json({
+        success: false,
+        message: `This record already belongs to order ${rec.linkedInvoiceNumber || ""}`.trim(),
+      });
+    }
+    const customerName = String(b.customerName || rec.customerName || "").trim();
+    if (!customerName) return res.status(400).json({ success: false, message: "Customer is required" });
+    const vendorName = canonicalVendor(b.vendor);
+    if (!vendorName) return res.status(400).json({ success: false, message: "Supplier is required" });
+
+    const ids = {};
+    const lineItems = [];
+    (rec.lineItems || []).forEach((li, j) => {
+      if (!li || li.removed || !(num(li.quantity) > 0)) return;
+      const lineId = li.lineId || newLineId();
+      if (li.lineId !== lineId) ids[`lineItems.${j}.lineId`] = lineId;
+      const line = {
+        lineId,
+        sku: String(li.sku || "").trim(),
+        description: String(li.description || "").trim(),
+        quantity: num(li.quantity),
+        unitPrice: 0,
+        subTotal: 0,
+      };
+      if (String(li.imbSku || "").trim()) line.imbSku = String(li.imbSku).trim();
+      lineItems.push(line);
+    });
+    if (!lineItems.length) return res.status(400).json({ success: false, message: "This record has no lines" });
+
+    // the next ISO- number; the record's title (what staff know it by) is
+    // kept as the order's custom number — a page from before the change may
+    // still send its typed number as invoiceNumber: that is the custom one too
+    const autoNumber = true;
+    let invoiceNumber = "";
+    const title = String(rec.invoiceNumber || "").trim();
+    const customNumber = cleanCustomNo(
+      b.customNumber != null ? b.customNumber : String(b.invoiceNumber || "").trim() || title,
+    );
+
+    const now = new Date();
+    const by = actorOf(req);
+    const customerId = await upsertNamed(db, CUSTOMERS, customerName, now);
+    const vendorId = await upsertNamed(db, VENDORS, vendorName, now);
+    invoiceNumber = await takeNumber(db);
+    const doc = {
+      invoiceNumber,
+      ...(customNumber ? { customNumber } : {}),
+      vendor: vendorName,
+      vendorId,
+      customerName,
+      customerId,
+      invoiceDate: new Date(now.getFullYear(), now.getMonth(), now.getDate()),
+      invoiceDateRaw: null,
+      invoiceUrl: null,
+      subtotal: 0,
+      tax: 0,
+      totalAmount: 0,
+      isCreditNote: false,
+      lineItems,
+      paidAmount: 0,
+      payments: [],
+      source: "upload",
+      uninvoiced: true,
+      fromDispatchId: rec._id,
+      createdBy: by,
+      createdAt: now,
+      updatedAt: now,
+    };
+    let r = null;
+    for (let attempt = 0; !r; attempt++) {
+      try {
+        r = await db.collection(ORDERS).insertOne(doc);
+      } catch (e) {
+        if (!e || e.code !== 11000) throw e;
+        if (attempt >= 5) {
+          return res.status(409).json({ success: false, message: `Order ${doc.invoiceNumber} already exists` });
+        }
+        delete doc._id;
+        doc.invoiceNumber = invoiceNumber = await takeNumber(db);
+      }
+    }
+    await db.collection(DISPATCH_UPLOADS).updateOne(
+      { _id },
+      {
+        $set: {
+          ...ids,
+          fromOrder: true,
+          linkedOrderId: r.insertedId,
+          linkedInvoiceNumber: invoiceNumber,
+          linkedCustomNumber: customNumber || null,
+          linkedAt: now,
+          linkedBy: by,
+          customerId,
+          customerName,
+          updatedAt: now,
+        },
+      },
+    );
+    return res.json({ success: true, id: r.insertedId, invoiceNumber, autoNumber, customNumber, lines: lineItems.length });
+  } catch (e) {
+    console.error("InFlow dispatch → order error:", e);
+    return res.status(500).json({ success: false, message: "Failed to create the sales order" });
   }
 });
 
@@ -2729,8 +4670,15 @@ router.post("/dispatch/manual/:id/link", VIEW_ORDERS, async (req, res) => {
     const _id = new ObjectId(req.params.id);
     const upload = await db
       .collection(DISPATCH_UPLOADS)
-      .findOne({ _id }, { projection: { _id: 1 } });
+      .findOne({ _id }, { projection: { _id: 1, fromOrder: 1 } });
     if (!upload) return res.status(404).json({ success: false, message: "Upload record not found" });
+    // made from its order (2026-12-30): it is that order's record for good
+    if (upload.fromOrder) {
+      return res.status(400).json({
+        success: false,
+        message: "This dispatch record was made from its sales order — it can't be linked to another one or unlinked",
+      });
+    }
 
     const now = new Date();
     const rawOrderId = req.body && req.body.orderId;
@@ -2741,6 +4689,7 @@ router.post("/dispatch/manual/:id/link", VIEW_ORDERS, async (req, res) => {
           $set: {
             linkedOrderId: null,
             linkedInvoiceNumber: null,
+            linkedCustomNumber: null,
             linkedAt: null,
             linkedBy: null,
             updatedAt: now,
@@ -2757,9 +4706,20 @@ router.post("/dispatch/manual/:id/link", VIEW_ORDERS, async (req, res) => {
       .collection(ORDERS)
       .findOne(
         { _id: new ObjectId(rawOrderId) },
-        { projection: { invoiceNumber: 1, customerName: 1, customerId: 1 } },
+        { projection: { invoiceNumber: 1, customNumber: 1, customerName: 1, customerId: 1 } },
       );
     if (!order) return res.status(404).json({ success: false, message: "Sales order not found" });
+    // an order has ONE dispatch record (2026-12-30): its batches, picks and
+    // the order's Dispatch tab all read that one
+    const other = await db
+      .collection(DISPATCH_UPLOADS)
+      .findOne({ linkedOrderId: order._id, _id: { $ne: _id } }, { projection: { invoiceNumber: 1 } });
+    if (other) {
+      return res.status(409).json({
+        success: false,
+        message: `Order ${order.invoiceNumber || ""} already has a dispatch record (${other.invoiceNumber || "untitled"}) — an order has only one`,
+      });
+    }
 
     await db.collection(DISPATCH_UPLOADS).updateOne(
       { _id },
@@ -2767,6 +4727,7 @@ router.post("/dispatch/manual/:id/link", VIEW_ORDERS, async (req, res) => {
         $set: {
           linkedOrderId: order._id,
           linkedInvoiceNumber: order.invoiceNumber || null,
+          linkedCustomNumber: order.customNumber || null,
           linkedAt: now,
           linkedBy: (req.user && req.user.username) || null,
           // The order is authoritative for the customer once linked — this
@@ -2783,6 +4744,9 @@ router.post("/dispatch/manual/:id/link", VIEW_ORDERS, async (req, res) => {
       customerName: order.customerName || null,
     });
   } catch (e) {
+    if (e && e.code === 11000) {
+      return res.status(409).json({ success: false, message: "That order already has a dispatch record — an order has only one" });
+    }
     console.error("InFlow dispatch link error:", e);
     return res.status(500).json({ success: false, message: "Failed to link dispatch record" });
   }
@@ -2914,7 +4878,7 @@ router.get("/dispatch/mine", STATEMENT, async (req, res) => {
       .toArray();
 
     const shape = (rec, recordType) => {
-      const items = Array.isArray(rec.lineItems) ? rec.lineItems : [];
+      const items = liveLines(rec.lineItems);
       const orderedQty = items.reduce((s, li) => s + num(li && li.quantity), 0);
       const dispatchedQty = items.reduce((s, li) => s + num(li && li.dispatchedQty), 0);
       return {
@@ -2969,9 +4933,20 @@ router.delete("/dispatch/manual/:id", VIEW_ORDERS, async (req, res) => {
       return res.status(400).json({ success: false, message: "Bad id" });
     }
     const db = await connectToDatabase();
+    const _id = new ObjectId(req.params.id);
+    // A record the PDA picks into (2026-12-30) stays: its batches are what a
+    // pick dispatched (the Zoho stock left with that pick), and a pick of
+    // the order — open or submitted — writes to it.
+    const doc = await db.collection(DISPATCH_UPLOADS).findOne({ _id }, { projection: { dispatchBatches: 1, invoiceNumber: 1 } });
+    if (!doc) return res.status(404).json({ success: false, message: "Not found" });
+    const picked = (doc.dispatchBatches || []).some((b) => b && b.pick)
+      || !!(await db.collection(PICKS).findOne({ dispatchId: String(_id), status: { $ne: "discarded" } }, { projection: { _id: 1 } }));
+    if (picked) {
+      return res.status(400).json({ success: false, message: `${doc.invoiceNumber || "This record"} has a pick from the PDA — it can't be deleted (close it instead)` });
+    }
     const r = await db
       .collection(DISPATCH_UPLOADS)
-      .deleteOne({ _id: new ObjectId(req.params.id) });
+      .deleteOne({ _id });
     if (r.deletedCount === 0) {
       return res.status(404).json({ success: false, message: "Not found" });
     }
@@ -2982,4 +4957,8 @@ router.delete("/dispatch/manual/:id", VIEW_ORDERS, async (req, res) => {
   }
 });
 
+// tests: a stand-in for a batch's Zoho stock adjustment
+router.__setDispatchAdjust = (fn) => { dispatchAdjust = fn || createDispatchAdjustment; };
+// tests: where a new order's number comes from, so none takes a real ISO- number
+router.__setOrderNumbers = (fn) => { takeNumber = fn || takeOrderNo; };
 module.exports = router;

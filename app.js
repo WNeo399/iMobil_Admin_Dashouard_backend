@@ -131,6 +131,8 @@ app.use(logger('dev'));
 app.use('/aiQuery', express.json({ limit: '15mb' }));
 // Blackbelt invoice emails upload the client-rendered PDF as base64 (~2-3mb).
 app.use('/blackbelt', express.json({ limit: '10mb' }));
+// InFlow → Email Invoice posts the browser-drawn invoice PDF the same way.
+app.use('/inflow/salesorders', express.json({ limit: '12mb' }));
 // 2mb limit so the SVP serial-list import (a few thousand serials posted as a
 // JSON array) fits; default 100kb is too small. Still bounded.
 // campaign drafts may arrive as JSON with a base64 zip

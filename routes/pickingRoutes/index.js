@@ -16,7 +16,15 @@
 //     /inflow-order (the pick page's InFlow switch); the older search of our
 //     own inflow_salesorders (SO-003874(PO11316…)) is still in /find.
 //
+//   · InFlow orders made in the dashboard (2026-12-30): every one has a
+//     dispatch record (Order Dispatch) made from it; the code on its printed
+//     pick sheet is its number. /find (source inflow) answers those first —
+//     the PDA asks the office server only when we have none. Their lines are
+//     the dispatch record's, and a submitted pick becomes a batch of that
+//     record (syncPickToDispatch).
+//
 //   GET  /picking/find?code=&source= the orders a scanned / typed code points at
+//   POST /picking/records/:id/dispatch-sync  write a submitted pick to its dispatch record again
 //   POST /picking/inflow-order       keep an order fetched from the office InFlow server
 //   POST /picking/records/:id/zoho-adjust   retry a submitted InFlow pick's Zoho stock adjustment
 //   (InFlow submit, 2026-12-17: deducts the picked stock in Zoho — reason
@@ -72,6 +80,8 @@ const { connectToDatabase } = require("../../utils/mongodb");
 const { requirePermission } = require("../../middleware/auth");
 const { handleZohoInventoryRequest, handleZohoInventoryPostRequest } = require("../../utils/zohoRequest");
 const { imageUrlFromId } = require("../../utils/productImage");
+// shelf bins and shelf order, shared with the InFlow pick sheet (2026-12-30)
+const { binOf, sortByShelf } = require("../../utils/stockLocations");
 
 const PICK = requirePermission("pick:order:pick");
 const VIEW = requirePermission("pick:record:view");
@@ -79,6 +89,8 @@ const RELEASE = requirePermission("pick:record:release");
 const ADJUST = requirePermission("pick:record:adjust");
 const PICKS = "imb_pick_records";
 const INFLOW_ORDERS = "inflow_salesorders";
+// the warehouse side of an InFlow order (Order Dispatch) — routes/inflowRoutes
+const DISPATCH = "inflow_dispatch_uploads";
 // InFlow orders from the office InFlow server (2026-12-17): that server is
 // only reachable on the office network, so the PDA's browser fetches the
 // order (GET http://192.168.1.132:3000/inflowSales?orderNumber=…) and posts
@@ -411,30 +423,57 @@ async function zohoCandidates(up) {
   return out;
 }
 
-async function inflowCandidates(d, up) {
-  if (up.length < 4) return [];
-  const ors = [{ invoiceNumber: new RegExp(escapeRegex(up), "i") }];
-  // "3874" / "SO3874" → SO-003874(…)
-  const digits = (up.match(/^(?:SO-?)?0*(\d{3,})$/) || [])[1];
-  if (digits) ors.push({ invoiceNumber: new RegExp(`^SO-0*${digits}(?!\\d)`, "i") });
-  // "BS111380" / "BS-111380" → BS_111380
-  const bs = (up.match(/^BS[-_]?0*(\d{3,})$/) || [])[1];
-  if (bs) ors.push({ invoiceNumber: new RegExp(`^BS[-_]?0*${bs}(?!\\d)`, "i") });
-  const rows = await d
+// Our own InFlow orders that are picked from their dispatch record
+// (2026-12-30): the order whose number is EXACTLY the code (case and spaces
+// aside — also without the "SO-" the PDA puts in front of typed digits) and
+// that has a dispatch record made from it. Left out: a closed record (its
+// number goes in info.closed, for the PDA to say so) and a number already
+// picked through the office InFlow server — one path per order, so its Zoho
+// stock is never deducted twice. Before this, the search was a loose one
+// over every order of ours; the PDA has not used it since 2026-12-17.
+async function inflowCandidates(d, up, info = {}) {
+  const forms = [...new Set([up, up.replace(/^SO-/, "")])].filter((c) => c.length >= 3 && c.length <= 80);
+  if (!forms.length) return [];
+  const exact = (c) => new RegExp("^\\s*" + c.split("").map(escapeRegex).join("\\s*") + "\\s*$", "i");
+  const orders = await d
     .collection(INFLOW_ORDERS)
-    .find({ $or: ors, isCreditNote: { $ne: true } }, { projection: { invoiceNumber: 1, customerName: 1, invoiceDate: 1, lineItems: 1 } })
+    .find({ $or: forms.map((c) => ({ invoiceNumber: exact(c) })), isCreditNote: { $ne: true } }, { projection: { invoiceNumber: 1, customNumber: 1, customerName: 1, invoiceDate: 1 } })
     .sort({ invoiceDate: -1 })
     .limit(10)
     .toArray();
-  return rows.map((o) => ({
-    source: "inflow",
-    id: String(o._id),
-    number: o.invoiceNumber,
-    customer: o.customerName || "",
-    date: o.invoiceDate ? new Date(o.invoiceDate).toISOString().slice(0, 10) : "",
-    status: "",
-    lines: (o.lineItems || []).length,
-  }));
+  if (!orders.length) return [];
+  const [recs, office] = await Promise.all([
+    d.collection(DISPATCH)
+      .find({ linkedOrderId: { $in: orders.map((o) => o._id) }, fromOrder: true }, { projection: { linkedOrderId: 1, closed: 1, lineItems: 1 } })
+      .toArray(),
+    d.collection(PICKS)
+      .find({ source: "inflow", orderId: { $in: orders.map((o) => codeKey(o.invoiceNumber)) }, status: { $ne: DISCARDED } }, { projection: { orderId: 1 } })
+      .toArray(),
+  ]);
+  const recOf = new Map(recs.map((r) => [String(r.linkedOrderId), r]));
+  const viaOffice = new Set(office.map((p) => p.orderId));
+  const out = [];
+  for (const o of orders) {
+    const rec = recOf.get(String(o._id));
+    if (!rec || viaOffice.has(codeKey(o.invoiceNumber))) continue;
+    if (rec.closed) {
+      info.closed = (info.closed || []).concat(o.invoiceNumber);
+      continue;
+    }
+    out.push({
+      source: "inflow",
+      id: String(o._id),
+      number: o.invoiceNumber,
+      // the order's custom number, shown beside the customer — the order is found by its system number only
+      customNumber: o.customNumber || "",
+      customer: o.customerName || "",
+      date: o.invoiceDate ? new Date(o.invoiceDate).toISOString().slice(0, 10) : "",
+      status: "",
+      lines: (rec.lineItems || []).filter((l) => l && !l.removed).length,
+      dispatch: true,
+    });
+  }
+  return out;
 }
 
 // What a scanned code is, when it matches no line on the order (2026-12-17):
@@ -480,9 +519,10 @@ router.get("/find", PICK, async (req, res) => {
     const only = req.query.source === "zoho" || req.query.source === "inflow" ? req.query.source : "";
     const d = await db();
     let zohoError = null;
+    const info = {};
     const [zoho, inflow] = await Promise.all([
       only === "inflow" ? [] : zohoCandidates(up).catch((e) => { zohoError = e.message; return []; }),
-      only === "zoho" ? [] : inflowCandidates(d, up),
+      only === "zoho" ? [] : inflowCandidates(d, up, info),
     ]);
     const all = zoho.concat(inflow);
     for (const source of ["zoho", "inflow"]) {
@@ -496,6 +536,8 @@ router.get("/find", PICK, async (req, res) => {
       return res.json({
         success: true,
         candidates: [],
+        // closed in Order Dispatch: not picked until it is reopened there
+        ...(info.closed ? { closed: info.closed } : {}),
         message: zohoError
           ? `Zoho couldn't be checked (${zohoError})${only ? "" : ` and no InFlow order matches ${up}`}`
           : `No ${only === "zoho" ? "Zoho " : only === "inflow" ? "InFlow " : ""}order found for ${up}`,
@@ -621,6 +663,45 @@ async function loadOrder(d, source, id) {
     if (!ObjectId.isValid(String(id))) return { error: "Bad order id", status: 400 };
     const o = await d.collection(INFLOW_ORDERS).findOne({ _id: new ObjectId(String(id)) });
     if (!o) return { error: "InFlow order not found", status: 404 };
+    // An order with a dispatch record made from it (2026-12-30) is picked
+    // from that record: its lines by their place there ("d<index>" — places
+    // never move, a line taken off the order is only marked removed). What
+    // Order Dispatch recorded itself (batches that are not a pick's) is
+    // already gone, so the pick offers the rest; a line with nothing left
+    // is left out. The picks' own batches are not taken off — a pick record
+    // keeps its total count across "Pick again".
+    const rec = await d.collection(DISPATCH).findOne({ linkedOrderId: o._id, fromOrder: true }, { projection: { lineItems: 1, dispatchBatches: 1, closed: 1 } });
+    if (rec) {
+      const byPicks = new Map();
+      for (const b of rec.dispatchBatches || []) {
+        if (!b || !b.pick) continue;
+        for (const bl of b.lines || []) byPicks.set(bl.lineIndex, (byPicks.get(bl.lineIndex) || 0) + (Number(bl.qty) || 0));
+      }
+      const lines = [];
+      (rec.lineItems || []).forEach((l, i) => {
+        if (!l || l.removed) return;
+        const elsewhere = Math.max(0, (Number(l.dispatchedQty) || 0) - (byPicks.get(i) || 0));
+        const qty = Math.max(0, Math.round(Number(l.quantity) || 0) - elsewhere);
+        if (!qty) return;
+        lines.push({
+          key: "d" + i,
+          sku: clean(l.imbSku || l.sku),
+          barcode: clean(l.sku),
+          name: clean(l.description),
+          qty,
+          codes: [...new Set([codeKey(l.imbSku), codeKey(l.sku)].filter(Boolean))],
+        });
+      });
+      return {
+        order: {
+          source, id: String(o._id), number: o.invoiceNumber, customer: o.customerName || "",
+          date: o.invoiceDate ? new Date(o.invoiceDate).toISOString().slice(0, 10) : "", status: "",
+          customNumber: o.customNumber || "",
+          dispatchId: String(rec._id), ...(rec.closed ? { closed: true } : {}),
+        },
+        lines,
+      };
+    }
     return {
       order: { source, id: String(o._id), number: o.invoiceNumber, customer: o.customerName || "", date: o.invoiceDate ? new Date(o.invoiceDate).toISOString().slice(0, 10) : "", status: "" },
       lines: (o.lineItems || []).map((l, i) => ({
@@ -635,14 +716,6 @@ async function loadOrder(d, source, id) {
   }
   return { error: "Unknown order source", status: 400 };
 }
-
-// The shelf bin inside a register location: "A1-C2-L3", "A3-A-L3-18", also
-// out of "Discontinue A4-G1-L2" or "A2-C2-L5-07 , A2-C2-L7-07" (the first
-// one). "N/A", "Discontinue", "New", "Display shelf" carry none.
-const binOf = (loc) => {
-  const m = String(loc || "").match(/(?:^|[^A-Z0-9])([A-Z]\d+(?:-[A-Z0-9]+)+)/i);
-  return m ? m[1].toUpperCase() : "";
-};
 
 // Bin locations and photos from the stock register, then the lines in shelf
 // order: lines with a bin by the bin, then other notes ("N/A",
@@ -668,14 +741,7 @@ async function withLocations(d, lines) {
     l.image = imageUrlFromId(it.imageId) || "";
     l.order = i;
   });
-  const rank = (l) => (l.bin ? 0 : l.location ? 1 : 2);
-  const cmp = (x, y) => x.localeCompare(y, "en", { numeric: true, sensitivity: "base" });
-  return lines.sort((a, b) =>
-    rank(a) - rank(b) ||
-    cmp(a.bin, b.bin) ||
-    cmp(a.location, b.location) ||
-    a.order - b.order,
-  );
+  return sortByShelf(lines);
 }
 
 router.get("/order", PICK, async (req, res) => {
@@ -819,6 +885,18 @@ router.post("/start", PICK, async (req, res) => {
     const lines = await withLocations(d, r.lines);
 
     let record = await d.collection(PICKS).findOne({ clientId });
+    // an order picked from its dispatch record (2026-12-30): a NEW pick is
+    // not opened on a closed record, or when Order Dispatch has dispatched
+    // everything and nothing was ever picked (a pick already open goes on)
+    if (r.order.dispatchId && !record) {
+      const before = await d.collection(PICKS).findOne({ source: r.order.source, orderId: r.order.id, status: { $ne: DISCARDED } }, { projection: { _id: 1, status: 1 } });
+      if (r.order.closed && !(before && before.status === PICKING)) {
+        return res.status(409).json({ success: false, message: `${r.order.number} is closed in Order Dispatch — reopen it there before picking` });
+      }
+      if (!r.lines.length && !before) {
+        return res.status(409).json({ success: false, message: `Everything on ${r.order.number} is already dispatched — nothing to pick` });
+      }
+    }
     if (record && (record.source !== r.order.source || record.orderId !== r.order.id)) {
       return res.status(409).json({ success: false, message: "This pick id belongs to another order — reload the page" });
     }
@@ -901,6 +979,7 @@ router.post("/start", PICK, async (req, res) => {
                   orderNumber: r.order.number,
                   customer: r.order.customer,
                   orderDate: r.order.date,
+                  ...(r.order.dispatchId ? { dispatchId: r.order.dispatchId } : {}),
                   lines: out,
                   totals,
                   complete: totals.short === 0,
@@ -951,6 +1030,8 @@ router.post("/start", PICK, async (req, res) => {
         orderNumber: r.order.number,
         customer: r.order.customer,
         orderDate: r.order.date,
+        // its dispatch record (Order Dispatch), when the order is picked from one
+        ...(r.order.dispatchId ? { dispatchId: r.order.dispatchId } : {}),
         lines: out,
         totals,
         complete: false,
@@ -1088,6 +1169,227 @@ const ADJUST_WAIT_MS = 25 * 1000;     // the PDA waits this long for the answer
 const ADJUST_STALE_MS = 10 * 60 * 1000; // a "pending" older than this may be retried
 const ZOHO_ORG_ID = "746138234";
 let zohoPost = handleZohoInventoryPostRequest; // replaced in tests
+
+// ── a pick becomes a dispatch batch (2026-12-30) ─────────────────────────
+// An InFlow order made in the dashboard is picked from its dispatch record
+// (Order Dispatch): the pick's lines are that record's lines (key "d<index>")
+// and every submit writes what it changed there —
+//   · more than this pick's batches hold → ONE new batch (pick: { recordId,
+//     n }, by the picker), like a batch recorded in Order Dispatch;
+//   · less → taken off this pick's batches, the latest first (an emptied
+//     batch goes);
+//   · each line's dispatchedQty follows; items picked that are not on the
+//     order ride on the batch as `extras`.
+// The stock leaves Zoho once, with the pick's own adjustment (adjustInflowPick)
+// — never with Order Dispatch's — and that outcome is shown on the batch.
+// One guarded write (the record as it was read), so a batch recorded in
+// Order Dispatch or an order edit in between is never overwritten; run
+// twice it changes nothing. Never throws: the outcome is kept on the pick
+// record (dispatchSync) and a supervisor can run it again.
+const pickBatchOf = (b, recId) => !!(b && b.pick && String(b.pick.recordId) === String(recId));
+const extraKey = (x) => codeKey(x && x.sku) || "N:" + codeKey(x && x.name);
+const qn = (v) => Math.max(0, Math.round(Number(v) || 0));
+
+async function syncPickOnce(d, recId) {
+  const rec = await d.collection(PICKS).findOne({ _id: recId }, { projection: { "lines.scans": 0, reopenPrev: 0 } });
+  if (!rec || !rec.dispatchId || !ObjectId.isValid(String(rec.dispatchId))) return { status: "skipped" };
+  if (!isSubmitted(rec)) return { status: "skipped", message: "The pick is not submitted" };
+  const _id = new ObjectId(String(rec.dispatchId));
+  const n = submitsOf(rec);
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const doc = await d.collection(DISPATCH).findOne({ _id }, { projection: { lineItems: 1, dispatchBatches: 1, updatedAt: 1, invoiceNumber: 1 } });
+    if (!doc) return { status: "failed", error: "The dispatch record of this order no longer exists" };
+    const items = Array.isArray(doc.lineItems) ? doc.lineItems : [];
+    const batches = (Array.isArray(doc.dispatchBatches) ? doc.dispatchBatches : []).map((b) => ({
+      ...b,
+      lines: (b.lines || []).map((l) => ({ ...l })),
+      ...(Array.isArray(b.extras) ? { extras: b.extras.map((x) => ({ ...x })) } : {}),
+    }));
+    const mine = (b) => pickBatchOf(b, rec._id);
+
+    // what this pick's batches hold now
+    const held = new Map();
+    const heldX = new Map();
+    for (const b of batches) {
+      if (!mine(b)) continue;
+      for (const l of b.lines) held.set(l.lineIndex, (held.get(l.lineIndex) || 0) + qn(l.qty));
+      for (const x of b.extras || []) heldX.set(extraKey(x), (heldX.get(extraKey(x)) || 0) + qn(x.qty));
+    }
+    // what the pick says now: per order line what it sells (not more than
+    // ordered), and never past the line's quantity whatever Order Dispatch
+    // recorded meanwhile
+    const want = new Map();
+    const wantX = new Map();
+    for (const l of rec.lines || []) {
+      if (l.extra) {
+        if (qn(l.picked) > 0) {
+          const k = extraKey(l);
+          const cur = wantX.get(k) || { sku: clean(l.sku), name: clean(l.name), qty: 0 };
+          cur.qty += qn(l.picked);
+          wantX.set(k, cur);
+        }
+        continue;
+      }
+      const m = /^d(\d+)$/.exec(String(l.key || ""));
+      if (!m) continue;
+      const idx = Number(m[1]);
+      const li = items[idx];
+      if (!li) continue;
+      const sold = Math.min(qn(l.picked), qn(l.ordered));
+      const room = Math.max(0, qn(li.quantity) - Math.max(0, qn(li.dispatchedQty) - (held.get(idx) || 0)));
+      want.set(idx, (want.get(idx) || 0) + Math.min(sold, room));
+    }
+
+    const now = new Date();
+    const set = { updatedAt: now };
+    const added = [];
+    const addedX = [];
+    const touched = new Set();
+    let taken = 0;
+    // off this pick's batches, the latest first
+    const takeOff = (left, pickFrom) => {
+      let got = 0;
+      for (let i = batches.length - 1; i >= 0 && left > 0; i--) {
+        const b = batches[i];
+        if (!mine(b)) continue;
+        for (const e of pickFrom(b)) {
+          if (left <= 0) break;
+          const t = Math.min(qn(e.qty), left);
+          if (!t) continue;
+          e.qty = qn(e.qty) - t;
+          left -= t;
+          got += t;
+          touched.add(b);
+        }
+      }
+      return got;
+    };
+    for (const idx of new Set([...held.keys(), ...want.keys()])) {
+      const delta = (want.get(idx) || 0) - (held.get(idx) || 0);
+      if (!delta) continue;
+      const li = items[idx] || {};
+      let applied = delta;
+      if (delta > 0) {
+        added.push({ lineIndex: idx, imbSku: li.imbSku || "", sku: li.sku || "", description: li.description || "", qty: delta });
+        set[`lineItems.${idx}.dispatchedAt`] = now;
+      } else {
+        applied = -takeOff(-delta, (b) => b.lines.filter((l) => l.lineIndex === idx));
+        taken += -applied;
+      }
+      if (applied) set[`lineItems.${idx}.dispatchedQty`] = Math.max(0, qn(li.dispatchedQty) + applied);
+    }
+    for (const k of new Set([...heldX.keys(), ...wantX.keys()])) {
+      const w = wantX.get(k);
+      const delta = ((w && w.qty) || 0) - (heldX.get(k) || 0);
+      if (delta > 0) addedX.push({ sku: w.sku, name: w.name, qty: delta });
+      else if (delta < 0) takeOff(-delta, (b) => (b.extras || []).filter((x) => extraKey(x) === k));
+    }
+
+    const unitsOf = (b) => b.lines.reduce((s, l) => s + qn(l.qty), 0);
+    const mineNow = () => batches.filter(mine);
+    if (!added.length && !addedX.length && !touched.size) {
+      const last = mineNow().pop();
+      return { status: "done", unchanged: true, batchNo: last ? last.batchNo : null, units: mineNow().reduce((s, b) => s + unitsOf(b), 0) };
+    }
+    // the batches this submit changed: counts as they are now; an emptied one goes
+    const removed = [];
+    let kept = batches.filter((b) => {
+      if (!touched.has(b)) return true;
+      b.lines = b.lines.filter((l) => qn(l.qty) > 0);
+      if (b.extras) {
+        b.extras = b.extras.filter((x) => qn(x.qty) > 0);
+        if (!b.extras.length) delete b.extras;
+      }
+      if (!b.lines.length && !b.extras) { removed.push(b.batchNo); return false; }
+      b.units = unitsOf(b);
+      b.pick = { ...b.pick, changedAt: now, changedN: n };
+      return true;
+    });
+    let batchNo = null;
+    let units = 0;
+    if (added.length || addedX.length) {
+      // max + 1 over the batches as they were read, so a number is not reused
+      batchNo = batches.reduce((mx, b) => Math.max(mx, Number(b && b.batchNo) || 0), 0) + 1;
+      units = added.reduce((s, l) => s + l.qty, 0);
+      added.sort((a, b) => a.lineIndex - b.lineIndex);
+      kept = kept.concat({
+        batchNo,
+        at: now,
+        by: rec.picker || null,
+        tracking: "",
+        units,
+        lines: added,
+        pick: { recordId: String(rec._id), n },
+        ...(addedX.length ? { extras: addedX } : {}),
+      });
+    }
+    set.dispatchBatches = kept;
+    const w = await d.collection(DISPATCH).updateOne({ _id, updatedAt: doc.updatedAt == null ? null : doc.updatedAt }, { $set: set });
+    if (w.matchedCount) {
+      const mineKept = kept.filter(mine);
+      return {
+        status: "done",
+        ...(batchNo ? { batchNo, units } : { batchNo: mineKept.length ? mineKept[mineKept.length - 1].batchNo : null }),
+        ...(taken ? { taken } : {}),
+        ...(removed.length ? { removedBatches: removed } : {}),
+        ...(batchNo ? { created: true } : {}),
+        n,
+      };
+    }
+    // Order Dispatch wrote in between: read again
+  }
+  return { status: "failed", error: "The dispatch record kept changing — try again" };
+}
+
+async function syncPickToDispatch(d, recId, by) {
+  let out;
+  try {
+    out = await syncPickOnce(d, recId);
+  } catch (e) {
+    out = { status: "failed", error: clean((e && e.message) || e).slice(0, 300) };
+  }
+  if (out.status === "skipped" && !out.message) return null; // not an order with a dispatch record
+  out = { ...out, at: new Date(), by: by || null };
+  try {
+    await d.collection(PICKS).updateOne({ _id: recId }, { $set: { dispatchSync: out } });
+  } catch (e) {
+    console.error("Pick dispatch sync: couldn't keep the outcome —", e.message);
+  }
+  if (out.status === "failed") console.error(`Pick ${recId}: dispatch record not updated — ${out.error}`);
+  return out;
+}
+
+// The pick's Zoho outcome on the batch its submit made (also after a slow
+// Zoho or a supervisor's retry). updatedAt is left alone: nothing about the
+// counts changes.
+async function stampPickBatch(d, rec, adj) {
+  try {
+    if (!rec || !rec.dispatchId || !ObjectId.isValid(String(rec.dispatchId)) || !adj) return;
+    const set = {};
+    const unset = {};
+    const f = (name) => `dispatchBatches.$[b].${name}`;
+    if (adj.status === "done") {
+      set[f("inventoryAdjustmentId")] = adj.id;
+      set[f("inventoryAdjustedAt")] = adj.at || new Date();
+      if (adj.number) set[f("inventoryAdjustmentRef")] = adj.number;
+      unset[f("inventoryAdjustmentError")] = "";
+    } else if (adj.status === "failed") {
+      set[f("inventoryAdjustmentError")] = adj.error || "The Zoho adjustment failed";
+    } else if (adj.status === "skipped") {
+      set[f("inventoryAdjustmentNote")] = adj.message || "Nothing to deduct in Zoho";
+      unset[f("inventoryAdjustmentError")] = "";
+    } else {
+      return;
+    }
+    await d.collection(DISPATCH).updateOne(
+      { _id: new ObjectId(String(rec.dispatchId)) },
+      { $set: set, ...(Object.keys(unset).length ? { $unset: unset } : {}) },
+      { arrayFilters: [{ "b.pick.recordId": String(rec._id), "b.pick.n": submitsOf(rec) }] },
+    );
+  } catch (e) {
+    console.error("Pick dispatch stamp:", e.message);
+  }
+}
 
 async function planAdjustment(d, rec) {
   // register rows for the picked SKUs: exact first, then any case.
@@ -1239,6 +1541,8 @@ async function adjustInflowPick(d, recId, by) {
   // picked again meanwhile, it goes in its history (never lost)
   const w = await d.collection(PICKS).updateOne({ _id: rec._id, "zohoAdjustment.status": "pending", "zohoAdjustment.at": now }, { $set: { zohoAdjustment: out } });
   if (!w.matchedCount) await d.collection(PICKS).updateOne({ _id: rec._id }, { $push: { zohoAdjustments: out } });
+  // the batch this submit made in the order's dispatch record shows it too
+  await stampPickBatch(d, rec, out);
   if (out.status === "failed") console.error(`Pick ${rec.orderNumber}: Zoho adjustment failed — ${out.error}`);
   return out;
 }
@@ -1298,6 +1602,7 @@ router.post("/submit", PICK, async (req, res) => {
       orderNumber: r.order.number,
       customer: r.order.customer,
       orderDate: r.order.date,
+      ...(r.order.dispatchId ? { dispatchId: r.order.dispatchId } : {}),
       lines: out,
       totals,
       complete: totals.short === 0,
@@ -1338,6 +1643,9 @@ router.post("/submit", PICK, async (req, res) => {
       const doc = { ...(clientId ? { clientId } : {}), source: r.order.source, orderId: r.order.id, picker: actor(req), startedAt, ...fields, submits: [entry] };
       id = (await d.collection(PICKS).insertOne(doc)).insertedId;
     }
+    // picked from its dispatch record: this submit becomes a batch there
+    // (before the Zoho call, whose outcome is then shown on that batch)
+    if (r.order.dispatchId) await syncPickToDispatch(d, id, actor(req));
     // InFlow: the stock leaves Zoho too (the pick is saved whatever happens)
     if (r.order.source === "inflow") await adjustWithin(d, id, actor(req));
     const record = await d.collection(PICKS).findOne({ _id: id });
@@ -1493,6 +1801,26 @@ router.post("/records/:id/zoho-adjust", ADJUST, async (req, res) => {
   }
 });
 
+// a supervisor writes a submitted pick to its dispatch record again (it
+// failed, or the record was busy) — changes nothing when it is already there
+router.post("/records/:id/dispatch-sync", ADJUST, async (req, res) => {
+  try {
+    if (!ObjectId.isValid(req.params.id)) return res.status(400).json({ success: false, message: "Bad id" });
+    const d = await db();
+    const _id = new ObjectId(req.params.id);
+    const rec = await d.collection(PICKS).findOne({ _id }, { projection: { source: 1, status: 1, dispatchId: 1, zohoAdjustment: 1, submits: 1 } });
+    if (!rec) return res.status(404).json({ success: false, message: "Pick record not found" });
+    if (!rec.dispatchId || !isSubmitted(rec)) return res.status(400).json({ success: false, message: "Only a submitted pick of an order with a dispatch record is written to Order Dispatch" });
+    const out = await syncPickToDispatch(d, _id, actor(req));
+    if (out && out.status === "done" && rec.zohoAdjustment) await stampPickBatch(d, rec, rec.zohoAdjustment);
+    const record = await d.collection(PICKS).findOne({ _id }, { projection: { reopenPrev: 0 } });
+    return res.json({ success: true, record });
+  } catch (e) {
+    console.error("Pick dispatch-sync error:", e);
+    return res.status(500).json({ success: false, message: "Couldn't update the dispatch record" });
+  }
+});
+
 router.get("/records/:id", VIEW, async (req, res) => {
   try {
     if (!ObjectId.isValid(req.params.id)) return res.status(400).json({ success: false, message: "Bad id" });
@@ -1509,4 +1837,4 @@ router.get("/records/:id", VIEW, async (req, res) => {
 // tests: a stand-in for the Zoho POST
 router.__setZohoPost = (fn) => { zohoPost = fn || handleZohoInventoryPostRequest; };
 module.exports = router;
-module.exports._internals = { codeKey, binOf, zohoCandidates, inflowCandidates, loadOrder, withLocations, pickLines, totalsOf, SHORT_REASONS, carryCounts, changesOf, planAdjustment };
+module.exports._internals = { codeKey, binOf, zohoCandidates, inflowCandidates, loadOrder, withLocations, pickLines, totalsOf, SHORT_REASONS, carryCounts, changesOf, planAdjustment, syncPickToDispatch, stampPickBatch };

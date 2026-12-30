@@ -76,6 +76,22 @@ async function upsertNamed(db, collection, name, now) {
   return doc ? doc._id : null;
 }
 
+// No two orders with the same number (user ask 2026-12-29: several people
+// work in InFlow at once). The unique index is what guarantees it — a check
+// before saving can't, when two saves land together. Made once per process;
+// if it can't be made (duplicates already there) that is logged and the
+// checks in the routes still apply.
+let _orderIndexed = false;
+async function ensureOrderIndexes(db) {
+  if (_orderIndexed) return;
+  try {
+    await db.collection(ORDERS).createIndex({ invoiceNumber: 1 }, { unique: true, name: "invoice_number_unique" });
+    _orderIndexed = true;
+  } catch (e) {
+    console.warn("InFlow order-number index not created:", (e && e.message) || e);
+  }
+}
+
 async function handleWebhook(req, res) {
   try {
     const secret = process.env.INFLOW_WEBHOOK_SECRET;
@@ -96,6 +112,7 @@ async function handleWebhook(req, res) {
     }
 
     const db = await connectToDatabase();
+    await ensureOrderIndexes(db);
     const now = new Date();
     const customerName = String(p.customerName || "").trim();
     const vendorName = canonicalVendor(p.vendor);
@@ -172,21 +189,31 @@ async function handleWebhook(req, res) {
       updatedAt: now,
     };
 
-    const r = await db.collection(ORDERS).findOneAndUpdate(
-      { invoiceNumber },
-      {
-        $set: set,
-        // preserve in-app payment state across repeat webhooks
-        $setOnInsert: {
-          invoiceNumber,
-          paidAmount: 0,
-          payments: [],
-          createdAt: now,
-          source: "webhook",
+    const save = () =>
+      db.collection(ORDERS).findOneAndUpdate(
+        { invoiceNumber },
+        {
+          $set: set,
+          // preserve in-app payment state across repeat webhooks
+          $setOnInsert: {
+            invoiceNumber,
+            paidAmount: 0,
+            payments: [],
+            createdAt: now,
+            source: "webhook",
+          },
         },
-      },
-      { upsert: true, returnDocument: "after" },
-    );
+        { upsert: true, returnDocument: "after" },
+      );
+    let r;
+    try {
+      r = await save();
+    } catch (e) {
+      // The same order sent twice at the same moment: the other call made
+      // it first (unique order number) — this one then updates that order.
+      if (!e || e.code !== 11000) throw e;
+      r = await save();
+    }
     const doc = r ? r.value || r : null;
 
     return res.json({
@@ -211,3 +238,4 @@ module.exports = router;
 module.exports.canonicalVendor = canonicalVendor;
 module.exports.parseDMY = parseDMY;
 module.exports.upsertNamed = upsertNamed;
+module.exports.ensureOrderIndexes = ensureOrderIndexes;
