@@ -608,8 +608,10 @@ router.post(
 );
 
 // Product search powers the SQT "Send Parts" picker (TechElite/Admin) and the
-// Selection collections picker (iMobile Admin/Admin).
-router.get("/searchProduct", requireAnyPermission("sqt:case:sendParts", "zoho:collection:edit"), async function (req, res, next) {
+// Selection collections picker (iMobile Admin/Admin). Also the SKU box of
+// InFlow → New Credit Note (2026-12-30): whoever records InFlow payments
+// makes credit notes — the iMobile Accountant held neither of the other two.
+router.get("/searchProduct", requireAnyPermission("sqt:case:sendParts", "zoho:collection:edit", "inflow:order:payment"), async function (req, res, next) {
   const keyword = req.query.keyword;
   const domainName = process.env.DOMAIN_NAME;
   if (!keyword || !domainName) {

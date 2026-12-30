@@ -4,6 +4,7 @@
 //   GET  /inflow/salesorders            paginated, filterable list
 //   GET  /inflow/salesorders/next-number   the next ISO- order number (New Order)
 //   GET  /inflow/salesorders/:id        one order (line items + payments)
+//   GET / POST /inflow/creditnotes, GET / DELETE /inflow/creditnotes/:id   credit notes (their own module)
 //   GET  /inflow/salesorders/:id/email  the Email Invoice dialog's starting point
 //   POST /inflow/salesorders/:id/email  email the invoice from its vendor's account
 //   PUT / DELETE /inflow/vendors/:id/email, POST …/email/test   a vendor's email settings
@@ -656,7 +657,8 @@ router.get("/salesorders", VIEW_ORDERS, async (req, res) => {
     if (req.query.vendor) match.vendor = String(req.query.vendor);
     const type = String(req.query.type || "");
     if (type === "credit") match.totalAmount = { $lt: 0 };
-    else if (type === "invoice") match.totalAmount = { $gte: 0 };
+    // Sales Orders asks for "invoice": credit notes have their own page
+    else if (type === "invoice") match.totalAmount = { $not: { $lt: 0 } };
     const search = String(req.query.search || "").trim();
     if (search) {
       const rx = new RegExp(escapeRegex(search), "i");
@@ -680,21 +682,29 @@ router.get("/salesorders", VIEW_ORDERS, async (req, res) => {
       : "invoiceDate";
     const sortDir = String(req.query.order).toLowerCase() === "asc" ? 1 : -1;
 
+    // byStatus is taken before the status filter: the page's status tabs show
+    // how many orders each status holds under the other filters (2026-12-30).
+    const onlyStatus = statusFilter ? [{ $match: { status: statusFilter } }] : [];
     const [agg] = await db
       .collection(ORDERS)
       .aggregate([
         { $match: match },
         { $addFields: DERIVED },
-        ...(statusFilter ? [{ $match: { status: statusFilter } }] : []),
-        { $sort: { [sortField]: sortDir, _id: -1 } },
         {
           $facet: {
             rows: [
+              ...onlyStatus,
+              { $sort: { [sortField]: sortDir, _id: -1 } },
               { $skip: (page - 1) * pageSize },
               { $limit: pageSize },
               { $project: { lineItems: 0, payments: 0, emailLog: 0 } },
             ],
-            total: [{ $count: "n" }],
+            total: [...onlyStatus, { $count: "n" }],
+            byStatus: [
+              {
+                $group: { _id: "$status", n: { $sum: 1 } },
+              },
+            ],
           },
         },
       ])
@@ -702,12 +712,22 @@ router.get("/salesorders", VIEW_ORDERS, async (req, res) => {
 
     const rows = ((agg && agg.rows) || []).map(withPdf);
     await attachDispatchState(db, rows);
+
+    // How many orders each status holds, for the page's status tabs.
+    const statusCounts = { all: 0, uninvoiced: 0, unpaid: 0, partial: 0, paid: 0, credit: 0 };
+    for (const g of (agg && agg.byStatus) || []) {
+      if (!(g._id in statusCounts)) continue;
+      statusCounts[g._id] = g.n;
+      statusCounts.all += g.n;
+    }
+
     return res.json({
       success: true,
       page,
       pageSize,
       total: agg && agg.total && agg.total[0] ? agg.total[0].n : 0,
       rows,
+      statusCounts,
     });
   } catch (e) {
     console.error("InFlow orders list error:", e);
@@ -739,41 +759,47 @@ async function orderWithNumber(db, invoiceNumber, exceptId) {
   return db.collection(ORDERS).findOne(q, { projection: { invoiceNumber: 1 } });
 }
 
-// The highest ISO-<number> an order carries (the base when there is none).
-async function highestOrderNo(db) {
-  const rows = await db
-    .collection(ORDERS)
-    .find({ invoiceNumber: { $regex: "^ISO-[0-9]{1,9}$", $options: "i" } }, { projection: { invoiceNumber: 1 } })
-    .toArray();
-  let max = ORDER_NO_BASE;
+// Two number series (2026-12-30): sales orders are ISO-<number>, credit
+// notes made in the dashboard are ICN-<number> — each with its own counter.
+const ORDER_SERIES = { prefix: ORDER_NO_PREFIX, base: ORDER_NO_BASE, counter: "salesOrder" };
+const CREDIT_NO_PREFIX = "ICN-";
+// also: a deleted credit note keeps its number (it is never given again)
+const CREDIT_SERIES = { prefix: CREDIT_NO_PREFIX, base: 10000, counter: "creditNote", also: "inflow_creditnotes_deleted" };
+
+// The highest <prefix><number> a document carries (the base when there is none).
+async function highestOrderNo(db, series = ORDER_SERIES) {
+  const q = { invoiceNumber: { $regex: "^" + escapeRegex(series.prefix) + "[0-9]{1,9}$", $options: "i" } };
+  const rows = await db.collection(ORDERS).find(q, { projection: { invoiceNumber: 1 } }).toArray();
+  if (series.also) rows.push(...(await db.collection(series.also).find(q, { projection: { invoiceNumber: 1 } }).toArray()));
+  let max = series.base;
   for (const r of rows) {
-    const n = Number(String(r.invoiceNumber).slice(ORDER_NO_PREFIX.length));
+    const n = Number(String(r.invoiceNumber).slice(series.prefix.length));
     if (Number.isFinite(n) && n > max) max = n;
   }
   return max;
 }
 
-// The number the next order would get — a look only.
-async function peekOrderNo(db) {
+// The number the next one would get — a look only.
+async function peekOrderNo(db, series = ORDER_SERIES) {
   const [highest, c] = await Promise.all([
-    highestOrderNo(db),
-    db.collection(COUNTERS).findOne({ _id: "salesOrder" }),
+    highestOrderNo(db, series),
+    db.collection(COUNTERS).findOne({ _id: series.counter }),
   ]);
   const held = c && c.at && Date.now() - new Date(c.at).getTime() < ORDER_NO_HOLD_MS ? Number(c.last) || 0 : 0;
-  return ORDER_NO_PREFIX + (Math.max(highest, held) + 1);
+  return series.prefix + (Math.max(highest, held) + 1);
 }
 
 // Take the next number: one atomic step on the counter, so each caller gets
 // its own.
-async function takeOrderNo(db) {
+async function takeOrderNo(db, series = ORDER_SERIES) {
   const col = db.collection(COUNTERS);
   for (let i = 0; i < 25; i++) {
-    const highest = await highestOrderNo(db);
+    const highest = await highestOrderNo(db, series);
     const now = new Date();
     let doc;
     try {
       const r = await col.findOneAndUpdate(
-        { _id: "salesOrder" },
+        { _id: series.counter },
         [
           {
             $set: {
@@ -800,19 +826,22 @@ async function takeOrderNo(db) {
       throw e;
     }
     if (!doc || !Number.isFinite(Number(doc.last))) break;
-    const invoiceNumber = ORDER_NO_PREFIX + doc.last;
+    const invoiceNumber = series.prefix + doc.last;
     const used = await db.collection(ORDERS).findOne({ invoiceNumber }, { projection: { _id: 1 } });
     if (!used) return invoiceNumber;
   }
-  throw new Error("Could not take an order number");
+  throw new Error("Could not take a number");
 }
 
 // Where a new order's number comes from — replaced in tests, so a test takes
-// no real number (router.__setOrderNumbers).
-let takeNumber = takeOrderNo;
+// no real number (router.__setOrderNumbers / __setCreditNumbers).
+let takeNumber = (db) => takeOrderNo(db, ORDER_SERIES);
+const takeCreditNo = (db) => takeOrderNo(db, CREDIT_SERIES);
+let takeCreditNumber = takeCreditNo;
 
-// A system number: ISO-<digits>. Never typed, never changed.
-const isSystemOrderNo = (v) => /^ISO-[0-9]{1,9}$/i.test(String(v == null ? "" : v).trim());
+// A system number: ISO-<digits> (an order) or ICN-<digits> (a credit note
+// made here). Never typed, never changed.
+const isSystemOrderNo = (v) => /^(ISO|ICN)-[0-9]{1,9}$/i.test(String(v == null ? "" : v).trim());
 
 // The user's own number for an order: one line, 60 characters at most.
 const cleanCustomNo = (v) => String(v == null ? "" : v).replace(/\s+/g, " ").trim().slice(0, 60);
@@ -1094,14 +1123,14 @@ router.put("/salesorders/:id/invoice-number", CREATE, async (req, res) => {
     if (isSystemOrderNo(order.invoiceNumber)) {
       return res.status(400).json({
         success: false,
-        message: `${order.invoiceNumber} is the order's system number — it can't be changed. Use the custom number for your own number.`,
+        message: `${order.invoiceNumber} is the system's number — it can't be changed. Use the custom number for your own number.`,
       });
     }
     if (order.invoiceNumber === invoiceNumber) {
       return res.json({ success: true, invoiceNumber, changed: false });
     }
     if (isSystemOrderNo(invoiceNumber)) {
-      return res.status(400).json({ success: false, message: "ISO- numbers are given by the system — they can't be typed" });
+      return res.status(400).json({ success: false, message: "ISO- and ICN- numbers are given by the system — they can't be typed" });
     }
 
     // Same uniqueness rule as create — invoiceNumber identifies the order.
@@ -2066,6 +2095,30 @@ router.put("/customers/:name", CREATE, async (req, res) => {
   }
 });
 
+// The customer's price list and its rate for each of these SKUs →
+// { priceList: { key, label } | null, prices: { sku: rate | null } }.
+// Read by New Order (GET /customer-prices) and by the credit note check.
+async function customerListPrices(db, name, skus) {
+  const cust = await db.collection(CUSTOMERS).findOne({ nameLower: String(name || "").toLowerCase() }, { projection: { priceList: 1 } });
+  const key = cust && CUSTOMER_PRICE_LISTS[cust.priceList] ? cust.priceList : null;
+  if (!key) return { priceList: null, prices: {} };
+  const { label, field } = CUSTOMER_PRICE_LISTS[key];
+  const prices = {};
+  skus.forEach((k) => { prices[k] = null; });
+  if (skus.length) {
+    const items = await db
+      .collection(STOCK_ITEMS)
+      .find({ sku: { $in: skus } }, { projection: { sku: 1, [field]: 1 } })
+      .toArray();
+    for (const it of items) {
+      const v = Number(it[field]);
+      if (it[field] == null || !Number.isFinite(v) || v <= 0 || Math.abs(v - PLACEHOLDER_RATE) < 0.001) continue;
+      if (prices[it.sku] == null) prices[it.sku] = round2(v);
+    }
+  }
+  return { priceList: { key, label }, prices };
+}
+
 // ── GET /inflow/customer-prices?customer=&skus=a,b ──────────────────
 // The customer's price list and its rate for each SKU (ex GST, from the
 // stock register), for New Order. A SKU with no rate in the list — not in
@@ -2079,24 +2132,7 @@ router.get("/customer-prices", CREATE, async (req, res) => {
       String(req.query.skus || "").split(",").map((x) => x.trim()).filter(Boolean),
     )].slice(0, 300);
     const db = await connectToDatabase();
-    const cust = await db.collection(CUSTOMERS).findOne({ nameLower: name.toLowerCase() }, { projection: { priceList: 1 } });
-    const key = cust && CUSTOMER_PRICE_LISTS[cust.priceList] ? cust.priceList : null;
-    if (!key) return res.json({ success: true, priceList: null, prices: {} });
-    const { label, field } = CUSTOMER_PRICE_LISTS[key];
-    const prices = {};
-    skus.forEach((k) => { prices[k] = null; });
-    if (skus.length) {
-      const items = await db
-        .collection(STOCK_ITEMS)
-        .find({ sku: { $in: skus } }, { projection: { sku: 1, [field]: 1 } })
-        .toArray();
-      for (const it of items) {
-        const v = Number(it[field]);
-        if (it[field] == null || !Number.isFinite(v) || v <= 0 || Math.abs(v - PLACEHOLDER_RATE) < 0.001) continue;
-        if (prices[it.sku] == null) prices[it.sku] = round2(v);
-      }
-    }
-    return res.json({ success: true, priceList: { key, label }, prices });
+    return res.json({ success: true, ...(await customerListPrices(db, name, skus)) });
   } catch (e) {
     console.error("InFlow customer prices error:", e);
     return res.status(500).json({ success: false, message: "Failed to load the price list" });
@@ -4957,8 +4993,549 @@ router.delete("/dispatch/manual/:id", VIEW_ORDERS, async (req, res) => {
   }
 });
 
+// ═════════════════════════════════════════════════════════════════════
+// Credit notes — their own module (user ask 2026-12-30)
+// ═════════════════════════════════════════════════════════════════════
+// A credit note stays what it always was: a document of inflow_salesorders
+// with a negative total (as the office InFlow sends them — each line a
+// negative quantity at its price). So Apply Credit, the statements, the
+// customer balances and the invoice PDF read it exactly as before. What is
+// new: its own list (Sales Orders no longer shows them), its own numbers
+// (ICN-10001 …) and making one in the dashboard — where a line the customer
+// never ordered gets a warning label (kept on the line as neverOrdered).
+//
+// Making or deleting one is a money decision: it needs the payment
+// permission (inflow:order:payment), like Apply Credit.
+
+const CREDIT_DELETED = CREDIT_SERIES.also;
+const GST_RATE = 0.1;
+const CREDIT_REASON_MAX = 500;
+
+const normKey = (v) => String(v == null ? "" : v).replace(/\s+/g, " ").trim().toLowerCase();
+
+// What a credit note's money says: the credit it gives, what was applied to
+// orders (applying lowers paidAmount) and what is left.
+function creditFigures(o) {
+  const creditAmount = round2(-num(o.totalAmount));
+  const available = Math.max(0, round2(num(o.paidAmount) - num(o.totalAmount)));
+  const applied = Math.max(0, round2(creditAmount - available));
+  const state = available <= 0.005 ? "used" : applied > 0.005 ? "partial" : "open";
+  return { creditAmount, applied, available, state };
+}
+
+// Everything a customer was ever supplied: each line with a quantity above 0
+// on any document of theirs. Looked up by code — the barcode and our SKU are
+// one list, because the office InFlow's item code on an iMobile Store order
+// IS our SKU, and a barcode's mapped SKU (SKU Mapping) counts too — and by
+// description, for lines that carry no code.
+async function customerHistory(db, customerName) {
+  const rows = await db
+    .collection(ORDERS)
+    .aggregate([
+      { $match: { customerName } },
+      { $sort: { invoiceDate: 1, _id: 1 } },
+      { $unwind: "$lineItems" },
+      { $match: { "lineItems.quantity": { $gt: 0 } } },
+      {
+        $project: {
+          _id: 0,
+          n: "$invoiceNumber",
+          d: "$invoiceDate",
+          v: "$vendor",
+          s: "$lineItems.sku",
+          i: "$lineItems.imbSku",
+          t: "$lineItems.description",
+          q: "$lineItems.quantity",
+          p: "$lineItems.unitPrice",
+          st: "$lineItems.subTotal",
+        },
+      },
+    ])
+    .toArray();
+
+  const text = (v) => String(v == null ? "" : v).trim();
+  const barcodes = [...new Set(rows.filter((r) => !text(r.i)).map((r) => text(r.s)).filter(Boolean))];
+  const mapped = await mappedSkus(db, barcodes);
+
+  const items = [];
+  const byCode = new Map();
+  const byDesc = new Map();
+  // who supplied this customer last — New Credit Note starts with that vendor
+  let lastVendor = "";
+  for (const r of rows) {
+    if (r.v) lastVendor = r.v;
+    const sku = text(r.s);
+    const imbSku = text(r.i) || mapped.get(sku) || "";
+    const description = text(r.t).replace(/\s+/g, " ");
+    const codes = [normKey(sku), normKey(imbSku)].filter(Boolean);
+    const desc = normKey(description);
+    if (!codes.length && !desc) continue;
+    let item = null;
+    for (const c of codes) if ((item = byCode.get(c))) break;
+    if (!item && !codes.length) item = byDesc.get(desc);
+    if (!item) {
+      item = { sku, imbSku, description, qty: 0, orders: 0, lastNumber: "", lastDate: null, lastPrice: 0, numbers: new Set() };
+      items.push(item);
+    }
+    for (const c of codes) if (!byCode.has(c)) byCode.set(c, item);
+    if (desc && !byDesc.has(desc)) byDesc.set(desc, item);
+    const q = num(r.q);
+    item.qty += q;
+    item.numbers.add(r.n);
+    // rows come oldest first: the last one seen is the latest order.
+    // What the customer paid per unit — the line's sub total carries its discount.
+    const paid = q > 0 && r.st != null && r.st !== "" && Number.isFinite(Number(r.st)) ? round2(num(r.st) / q) : round2(r.p);
+    item.lastNumber = r.n || "";
+    item.lastDate = r.d || null;
+    item.lastPrice = paid;
+    if (!item.sku && sku) item.sku = sku;
+    if (!item.imbSku && imbSku) item.imbSku = imbSku;
+    if (description) item.description = description;
+  }
+  for (const it of items) {
+    it.orders = it.numbers.size;
+    delete it.numbers;
+  }
+  return { items, byCode, byDesc, lastVendor };
+}
+
+// barcode → our SKU, from the SKU Mapping list
+async function mappedSkus(db, barcodes) {
+  const out = new Map();
+  if (!barcodes.length) return out;
+  const maps = await db
+    .collection(SKU_MAP)
+    .find({ barcode: { $in: barcodes }, sku: { $nin: ["", null] } }, { projection: { barcode: 1, sku: 1 } })
+    .toArray();
+  for (const m of maps) out.set(m.barcode, m.sku);
+  return out;
+}
+
+// Did the customer ever get this item? → { item, by } or null.
+// by: "barcode" | "sku" | "description".
+function matchHistory(hist, line, mapped) {
+  const sku = normKey(line.sku);
+  const imbSku = normKey(line.imbSku) || normKey(mapped && mapped.get(String(line.sku == null ? "" : line.sku).trim()));
+  if (sku && hist.byCode.has(sku)) return { item: hist.byCode.get(sku), by: "barcode" };
+  if (imbSku && hist.byCode.has(imbSku)) return { item: hist.byCode.get(imbSku), by: "sku" };
+  const desc = normKey(line.description);
+  if (desc && hist.byDesc.has(desc)) return { item: hist.byDesc.get(desc), by: "description" };
+  return null;
+}
+
+const historyItemOut = (it) => ({
+  sku: it.sku,
+  imbSku: it.imbSku,
+  description: it.description,
+  qty: it.qty,
+  orders: it.orders,
+  lastNumber: it.lastNumber,
+  lastDate: it.lastDate,
+  lastPrice: it.lastPrice,
+});
+
+// A customer the system knows: on the Customer page, or on any order.
+async function knownCustomer(db, customerName) {
+  if (!customerName) return false;
+  const [c, o] = await Promise.all([
+    db.collection(CUSTOMERS).findOne({ name: customerName }, { projection: { _id: 1 } }),
+    db.collection(ORDERS).findOne({ customerName }, { projection: { _id: 1 } }),
+  ]);
+  return !!(c || o);
+}
+
+// ── GET /inflow/creditnotes ─────────────────────────────────────────
+// The credit notes: filters customer, vendor, search, dateFrom / dateTo,
+// state = available (credit left) | used.
+router.get("/creditnotes", VIEW_ORDERS, async (req, res) => {
+  try {
+    const db = await connectToDatabase();
+    const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+    const pageSize = Math.min(Math.max(parseInt(req.query.pageSize, 10) || 25, 1), 200);
+
+    const match = { totalAmount: { $lt: 0 } };
+    if (req.query.customer) match.customerName = String(req.query.customer);
+    if (req.query.vendor) match.vendor = String(req.query.vendor);
+    const search = String(req.query.search || "").trim();
+    if (search) {
+      const rx = new RegExp(escapeRegex(search), "i");
+      match.$or = [{ invoiceNumber: rx }, { customNumber: rx }, { customerName: rx }, { vendor: rx }];
+    }
+    if (req.query.dateFrom || req.query.dateTo) {
+      match.invoiceDate = {};
+      if (req.query.dateFrom) match.invoiceDate.$gte = new Date(req.query.dateFrom);
+      if (req.query.dateTo) {
+        const d = new Date(req.query.dateTo);
+        d.setHours(23, 59, 59, 999);
+        match.invoiceDate.$lte = d;
+      }
+    }
+    const state = ["available", "used"].includes(req.query.state) ? req.query.state : null;
+    const sortField = ["invoiceDate", "creditAmount", "applied", "available", "customerName", "invoiceNumber"].includes(req.query.sort)
+      ? req.query.sort
+      : "invoiceDate";
+    const sortDir = String(req.query.order).toLowerCase() === "asc" ? 1 : -1;
+
+    const total = { $ifNull: ["$totalAmount", 0] };
+    const paid = { $ifNull: ["$paidAmount", 0] };
+    const onlyState = state
+      ? [{ $match: { available: state === "available" ? { $gt: 0.005 } : { $lte: 0.005 } } }]
+      : [];
+    const [agg] = await db
+      .collection(ORDERS)
+      .aggregate([
+        { $match: match },
+        {
+          $addFields: {
+            creditAmount: { $multiply: [-1, total] },
+            available: { $max: [0, { $subtract: [paid, total] }] },
+            lineItemCount: { $size: { $ifNull: ["$lineItems", []] } },
+            // lines the customer had never ordered when the note was made
+            neverOrderedCount: {
+              $size: {
+                $filter: { input: { $ifNull: ["$lineItems", []] }, as: "li", cond: { $eq: ["$$li.neverOrdered", true] } },
+              },
+            },
+          },
+        },
+        { $addFields: { applied: { $max: [0, { $subtract: ["$creditAmount", "$available"] }] } } },
+        {
+          $facet: {
+            // counted before the state filter: the tabs show every state
+            byState: [{ $group: { _id: { $gt: ["$available", 0.005] }, n: { $sum: 1 } } }],
+            rows: [
+              ...onlyState,
+              { $sort: { [sortField]: sortDir, _id: -1 } },
+              { $skip: (page - 1) * pageSize },
+              { $limit: pageSize },
+              { $project: { lineItems: 0, payments: 0, emailLog: 0, creditApplications: 0 } },
+            ],
+            total: [...onlyState, { $count: "n" }],
+          },
+        },
+      ])
+      .toArray();
+
+    const rows = ((agg && agg.rows) || []).map((o) => {
+      const f = creditFigures(o);
+      return withPdf({ ...o, ...f, madeHere: o.source === "upload" });
+    });
+    const stateCounts = { all: 0, available: 0, used: 0 };
+    for (const g of (agg && agg.byState) || []) {
+      stateCounts[g._id ? "available" : "used"] += g.n;
+      stateCounts.all += g.n;
+    }
+    return res.json({
+      success: true,
+      page,
+      pageSize,
+      total: agg && agg.total && agg.total[0] ? agg.total[0].n : 0,
+      rows,
+      stateCounts,
+    });
+  } catch (e) {
+    console.error("InFlow credit notes list error:", e);
+    return res.status(500).json({ success: false, message: "Failed to load credit notes" });
+  }
+});
+
+// GET /inflow/creditnotes/next-number → { number: "ICN-10001" } (a look)
+router.get("/creditnotes/next-number", PAY, async (req, res) => {
+  try {
+    const db = await connectToDatabase();
+    await ensureOrderIndexes(db);
+    return res.json({ success: true, number: await peekOrderNo(db, CREDIT_SERIES), prefix: CREDIT_NO_PREFIX });
+  } catch (e) {
+    console.error("InFlow next credit note number error:", e);
+    return res.status(500).json({ success: false, message: "Failed to get the next credit note number" });
+  }
+});
+
+// POST /inflow/creditnotes/check — body { customerName, lines: [{ imbSku, description }] }
+// → lines: [{ ordered: true | false | null, by, item, listPrice }] in the same
+// order, and priceList: { key, label } | null. null = the line names nothing
+// yet. This is the answer the warning label of New Credit Note shows; the
+// save works it out again. A line is typed as in New Order (user 2026-12-30):
+// our SKU, picked from the Zoho products, and a description — no barcode (one
+// sent by an older page is still read). item.lastPrice is what the customer
+// last paid; listPrice is the SKU's rate in the customer's price list, for an
+// item they never ordered — the same price New Order would fill in.
+router.post("/creditnotes/check", PAY, async (req, res) => {
+  try {
+    const b = req.body || {};
+    const customerName = String(b.customerName || "").trim();
+    const lines = (Array.isArray(b.lines) ? b.lines : []).slice(0, 500);
+    if (!customerName) return res.json({ success: true, known: 0, lastVendor: "", priceList: null, lines: lines.map(() => ({ ordered: null })) });
+    const db = await connectToDatabase();
+    const hist = await customerHistory(db, customerName);
+    const mapped = await mappedSkus(
+      db,
+      [...new Set(lines.filter((l) => l && !normKey(l.imbSku)).map((l) => String(l.sku == null ? "" : l.sku).trim()).filter(Boolean))],
+    );
+    const text = (v) => String(v == null ? "" : v).trim();
+    const skuOf = (l) => (l ? text(l.imbSku) || mapped.get(text(l.sku)) || "" : "");
+    const list = await customerListPrices(db, customerName, [...new Set(lines.map(skuOf).filter(Boolean))].slice(0, 500));
+    return res.json({
+      success: true,
+      known: hist.items.length,
+      lastVendor: hist.lastVendor,
+      priceList: list.priceList,
+      lines: lines.map((l) => {
+        if (!l || (!normKey(l.sku) && !normKey(l.imbSku) && !normKey(l.description))) return { ordered: null };
+        const m = matchHistory(hist, l, mapped);
+        const p = list.prices[skuOf(l)];
+        return { ...(m ? { ordered: true, by: m.by, item: historyItemOut(m.item) } : { ordered: false }), listPrice: p == null ? null : p };
+      }),
+    });
+  } catch (e) {
+    console.error("InFlow credit note check error:", e);
+    return res.status(500).json({ success: false, message: "Failed to check the items" });
+  }
+});
+
+// ── POST /inflow/creditnotes — make a credit note ───────────────────
+// Body: { customerName, vendor, invoiceDate (dd/mm/yyyy), customNumber,
+// reason, includeTax, lineItems: [{ sku, imbSku, description, quantity,
+// unitPrice }] } — quantities and prices typed as positive numbers. Saved in
+// InFlow's shape: each line a negative quantity, the totals negative. The
+// number is the next ICN- number. A line the customer never ordered is kept
+// with neverOrdered: true — a label, never a refusal (user 2026-12-30: they
+// may have bought it on another platform of ours, or we take back something
+// we never sold them).
+router.post("/creditnotes", PAY, async (req, res) => {
+  try {
+    const p = req.body || {};
+    const customerName = String(p.customerName || "").trim();
+    const vendorName = canonicalVendor(p.vendor);
+    if (!customerName) return res.status(400).json({ success: false, message: "Customer is required" });
+    if (!vendorName) return res.status(400).json({ success: false, message: "Supplier is required" });
+
+    const lineItems = [];
+    let lineNo = 0;
+    for (const li of Array.isArray(p.lineItems) ? p.lineItems : []) {
+      if (!li) continue;
+      const sku = String(li.sku == null ? "" : li.sku).trim();
+      const imbSku = String(li.imbSku == null ? "" : li.imbSku).trim();
+      const description = String(li.description == null ? "" : li.description).replace(/\s+/g, " ").trim();
+      const qtyRaw = String(li.quantity == null ? "" : li.quantity).trim();
+      const priceRaw = String(li.unitPrice == null ? "" : li.unitPrice).trim();
+      if (!sku && !imbSku && !description && !qtyRaw && !priceRaw) continue; // an empty row
+      lineNo++;
+      if (!sku && !imbSku && !description) {
+        return res.status(400).json({ success: false, message: `Line ${lineNo} needs a description or a SKU` });
+      }
+      const quantity = Number(qtyRaw);
+      if (!Number.isFinite(quantity) || quantity <= 0 || quantity > 1000000) {
+        return res.status(400).json({ success: false, message: `Line ${lineNo}: the quantity must be above 0` });
+      }
+      const price = priceRaw === "" ? 0 : Number(priceRaw);
+      if (!Number.isFinite(price) || price < 0 || price > 1000000) {
+        return res.status(400).json({ success: false, message: `Line ${lineNo}: the price must be 0 or more` });
+      }
+      const unitPrice = round2(price);
+      const line = {
+        lineId: newLineId(),
+        sku,
+        description,
+        quantity: -quantity,
+        unitPrice,
+        subTotal: round2(-(quantity * unitPrice)),
+      };
+      if (imbSku) line.imbSku = imbSku;
+      lineItems.push(line);
+    }
+    if (!lineItems.length) return res.status(400).json({ success: false, message: "Add at least one line" });
+    if (lineItems.length > 500) return res.status(400).json({ success: false, message: "Too many lines (500 at most)" });
+
+    const subtotal = round2(lineItems.reduce((s, li) => s + li.subTotal, 0));
+    const tax = p.includeTax === false ? 0 : round2(subtotal * GST_RATE);
+    const totalAmount = round2(subtotal + tax);
+    if (!(totalAmount < 0)) {
+      return res.status(400).json({ success: false, message: "A credit note needs an amount — give at least one line a price" });
+    }
+
+    const db = await connectToDatabase();
+    await ensureOrderIndexes(db);
+    if (!(await knownCustomer(db, customerName))) {
+      return res.status(400).json({ success: false, message: `${customerName} is not a customer yet — a credit note goes to an existing customer` });
+    }
+    const now = new Date();
+    const customerId = await upsertNamed(db, CUSTOMERS, customerName, now);
+    const vendorId = await upsertNamed(db, VENDORS, vendorName, now);
+
+    // The warning label: lines this customer was never supplied. Worked out
+    // before the mapped SKUs are stamped, on the same data the dialog asked.
+    const hist = await customerHistory(db, customerName);
+    const mapped = await mappedSkus(db, [...new Set(lineItems.filter((l) => !l.imbSku).map((l) => l.sku).filter(Boolean))]);
+    let neverOrdered = 0;
+    for (const li of lineItems) {
+      if (!matchHistory(hist, li, mapped)) {
+        li.neverOrdered = true;
+        neverOrdered++;
+      }
+    }
+    await stampMappedSkus(db, lineItems);
+
+    const customNumber = cleanCustomNo(p.customNumber);
+    const reason = String(p.reason == null ? "" : p.reason).replace(/\s+/g, " ").trim().slice(0, CREDIT_REASON_MAX);
+    const dateRaw = p.invoiceDate != null && String(p.invoiceDate).trim() ? String(p.invoiceDate).trim() : null;
+    const by = (req.user && (req.user.username || req.user.email)) || null;
+    let invoiceNumber = await takeCreditNumber(db);
+    const doc = {
+      invoiceNumber,
+      ...(customNumber ? { customNumber } : {}),
+      vendor: vendorName,
+      vendorId,
+      customerName,
+      customerId,
+      invoiceDate: parseDMY(dateRaw) || new Date(now.getFullYear(), now.getMonth(), now.getDate()),
+      invoiceDateRaw: dateRaw,
+      invoiceUrl: null,
+      subtotal,
+      tax,
+      totalAmount,
+      isCreditNote: true,
+      ...(reason ? { creditReason: reason } : {}),
+      lineItems,
+      paidAmount: 0,
+      payments: [],
+      creditApplications: [],
+      source: "upload",
+      createdBy: by,
+      createdAt: now,
+      updatedAt: now,
+    };
+    let r = null;
+    for (let attempt = 0; !r; attempt++) {
+      try {
+        r = await db.collection(ORDERS).insertOne(doc);
+      } catch (e) {
+        if (!e || e.code !== 11000) throw e;
+        if (attempt >= 5) {
+          return res.status(409).json({ success: false, message: `Credit note ${doc.invoiceNumber} already exists` });
+        }
+        delete doc._id;
+        doc.invoiceNumber = invoiceNumber = await takeCreditNumber(db);
+      }
+    }
+    console.log(`InFlow credit note ${invoiceNumber} made by ${by || "?"}: ${customerName}, ${totalAmount}, ${lineItems.length} lines, ${neverOrdered} never ordered`);
+    return res.json({
+      success: true,
+      id: r.insertedId,
+      invoiceNumber,
+      customNumber,
+      lines: lineItems.length,
+      neverOrdered,
+      subtotal,
+      tax,
+      totalAmount,
+      creditAmount: round2(-totalAmount),
+    });
+  } catch (e) {
+    console.error("InFlow create credit note error:", e);
+    return res.status(500).json({ success: false, message: "Failed to create the credit note" });
+  }
+});
+
+// Why a credit note can't be deleted ("" = it can): only one made in the
+// dashboard, and only while none of its credit is applied to an order.
+function creditDeleteBlock(o) {
+  if (o.source !== "upload") return "This credit note came from InFlow — it can't be deleted here";
+  const apps = Array.isArray(o.creditApplications) ? o.creditApplications : [];
+  if (apps.length || Math.abs(num(o.paidAmount)) > 0.005) {
+    const where = [...new Set(apps.map((a) => a && a.invoiceNumber).filter(Boolean))].slice(0, 3).join(", ");
+    return "Its credit is applied to " + (where || "an order") + " — remove that payment from the order first";
+  }
+  return "";
+}
+
+// ── GET /inflow/creditnotes/:id ─────────────────────────────────────
+router.get("/creditnotes/:id", VIEW_ORDERS, async (req, res) => {
+  try {
+    if (!ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ success: false, message: "Bad id" });
+    }
+    const db = await connectToDatabase();
+    const [note] = await db
+      .collection(ORDERS)
+      .aggregate([{ $match: { _id: new ObjectId(req.params.id) } }, { $addFields: DERIVED }])
+      .toArray();
+    if (!note) return res.status(404).json({ success: false, message: "Not found" });
+    if (!(num(note.totalAmount) < 0)) {
+      return res.status(400).json({ success: false, message: `${note.invoiceNumber} is not a credit note`, notCreditNote: true });
+    }
+    Object.assign(note, creditFigures(note));
+    note.madeHere = note.source === "upload";
+    note.numberLocked = isSystemOrderNo(note.invoiceNumber);
+    const time = (d) => (d ? new Date(d).getTime() || 0 : 0);
+    note.applications = (Array.isArray(note.creditApplications) ? note.creditApplications : [])
+      .map((a) => ({
+        applicationId: a.applicationId,
+        invoiceId: a.invoiceId,
+        invoiceNumber: a.invoiceNumber || "",
+        amount: round2(a.amount),
+        date: a.date || a.appliedAt || null,
+        appliedBy: a.appliedBy || "",
+      }))
+      .sort((a, b) => time(b.date) - time(a.date));
+    delete note.creditApplications;
+    const block = creditDeleteBlock({ ...note, creditApplications: note.applications });
+    note.canDelete = !block;
+    if (block) note.deleteBlock = block;
+    note.neverOrderedCount = (note.lineItems || []).filter((li) => li && li.neverOrdered === true).length;
+    // no InFlow PDF: what the drawn credit note shows for the two parties
+    if (!note.invoiceUrl) note.invoiceParties = await invoiceParties(db, note);
+    return res.json({ success: true, creditNote: withPdf(note) });
+  } catch (e) {
+    console.error("InFlow credit note detail error:", e);
+    return res.status(500).json({ success: false, message: "Failed to load the credit note" });
+  }
+});
+
+// ── DELETE /inflow/creditnotes/:id ──────────────────────────────────
+// A credit note made in the dashboard by mistake, while nothing of it is
+// applied. A copy is kept in inflow_creditnotes_deleted.
+router.delete("/creditnotes/:id", PAY, async (req, res) => {
+  try {
+    if (!ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ success: false, message: "Bad id" });
+    }
+    const db = await connectToDatabase();
+    const _id = new ObjectId(req.params.id);
+    const doc = await db.collection(ORDERS).findOne({ _id });
+    if (!doc) return res.status(404).json({ success: false, message: "Not found" });
+    if (!(num(doc.totalAmount) < 0)) {
+      return res.status(400).json({ success: false, message: `${doc.invoiceNumber} is not a credit note` });
+    }
+    const block = creditDeleteBlock(doc);
+    if (block) return res.status(400).json({ success: false, message: block });
+    const by = (req.user && (req.user.username || req.user.email)) || null;
+    const { _id: originalId, ...rest } = doc;
+    const kept = await db.collection(CREDIT_DELETED).insertOne({ ...rest, originalId, deletedAt: new Date(), deletedBy: by });
+    // still untouched? (a credit applied in this very moment keeps it)
+    const r = await db.collection(ORDERS).deleteOne({
+      _id,
+      totalAmount: { $lt: 0 },
+      source: "upload",
+      paidAmount: { $in: [0, null] },
+      "creditApplications.0": { $exists: false },
+    });
+    if (!r.deletedCount) {
+      await db.collection(CREDIT_DELETED).deleteOne({ _id: kept.insertedId });
+      return res.status(409).json({ success: false, message: "This credit note changed meanwhile — open it again" });
+    }
+    console.log(`InFlow credit note ${doc.invoiceNumber} deleted by ${by || "?"}: ${doc.customerName}, ${doc.totalAmount}`);
+    return res.json({ success: true, invoiceNumber: doc.invoiceNumber });
+  } catch (e) {
+    console.error("InFlow credit note delete error:", e);
+    return res.status(500).json({ success: false, message: "Failed to delete the credit note" });
+  }
+});
+
 // tests: a stand-in for a batch's Zoho stock adjustment
 router.__setDispatchAdjust = (fn) => { dispatchAdjust = fn || createDispatchAdjustment; };
 // tests: where a new order's number comes from, so none takes a real ISO- number
-router.__setOrderNumbers = (fn) => { takeNumber = fn || takeOrderNo; };
+router.__setOrderNumbers = (fn) => { takeNumber = fn || ((db) => takeOrderNo(db, ORDER_SERIES)); };
+// … and a credit note's ICN- number
+router.__setCreditNumbers = (fn) => { takeCreditNumber = fn || takeCreditNo; };
 module.exports = router;
