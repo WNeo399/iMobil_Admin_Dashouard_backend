@@ -158,6 +158,10 @@ const SHOP_CASE_PERMISSIONS = [
 
 const ROLE_PERMISSIONS = {
   [ROLES.ADMIN]: ["*:*:*"],
+  // Held by Admin alone (through "*:*:*"), by no list below:
+  //   inflow:credit:approve — approving an InFlow credit note (2026-12-30);
+  //   a credit note made in the dashboard gives no credit until then. Add
+  //   the key to a role's list to let that role approve.
   // iMobile Admin owns the iMobile-side modules: Zoho Inventory / Tools, the
   // Repair (RepairDesk) page, and the Apple SVP genuine-parts enquiries.
   // InFlow: iMobile Admin can view orders + customers; recording payments is

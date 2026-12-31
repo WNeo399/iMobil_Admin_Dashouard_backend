@@ -16,7 +16,6 @@
 //   GET  /inflow/filters                distinct customers / vendors
 //
 // balance = totalAmount - paidAmount. status is derived:
-//   uninvoiced       → "uninvoiced" (dispatched first, prices later — 2026-12-30)
 //   totalAmount < 0 → "credit"  (a credit note under the customer)
 //   paidAmount <= 0 → "unpaid"; paid < total → "partial"; else "paid".
 
@@ -49,6 +48,9 @@ const { binOf, sortByShelf } = require("../../utils/stockLocations");
 const VIEW_ORDERS = requirePermission("inflow:order:view");
 const VIEW_CUSTOMERS = requirePermission("inflow:customer:view");
 const PAY = requirePermission("inflow:order:payment");
+// Approving a credit note (2026-12-30): its own permission. Only Admin holds
+// it ("*:*:*") until a role is given it in constants/roles.js.
+const APPROVE_CREDIT = requirePermission("inflow:credit:approve");
 const CREATE = requirePermission("inflow:order:create");
 // Emailing an invoice: whoever makes orders or records their payments.
 const EMAIL_INVOICE = requireAnyPermission("inflow:order:create", "inflow:order:payment");
@@ -272,8 +274,6 @@ const DERIVED = {
   status: {
     $switch: {
       branches: [
-        // no invoice yet: dispatched first, the prices come later (2026-12-30)
-        { case: { $eq: ["$uninvoiced", true] }, then: "uninvoiced" },
         { case: { $lt: [{ $ifNull: ["$totalAmount", 0] }, 0] }, then: "credit" },
         { case: { $lte: [{ $ifNull: ["$paidAmount", 0] }, 0] }, then: "unpaid" },
         { case: { $lt: [{ $ifNull: ["$paidAmount", 0] }, "$totalAmount"] }, then: "partial" },
@@ -373,14 +373,18 @@ async function attachDispatchState(db, orders) {
   return orders;
 }
 
-function statusOf(total, paid, uninvoiced) {
-  if (uninvoiced === true) return "uninvoiced";
+function statusOf(total, paid) {
   if (total < 0) return "credit";
   if (paid <= 0) return "unpaid";
   if (paid < total) return "partial";
   return "paid";
 }
-const NOT_INVOICED_MSG = "This order has no invoice yet — fill in its prices and mark it as invoiced first";
+// Not money yet: a credit note waiting for approval (pendingApproval: true,
+// 2026-12-30). It counts in no balance and gives no credit to use. (The
+// "Uninvoiced" order status of 2026-12-30 was removed on 2026-12-31: an old
+// `uninvoiced` field on an order is no longer read.)
+const NOT_MONEY_YET = { $eq: ["$pendingApproval", true] };
+const creditPendingMsg = (number) => `${number || "This credit note"} is waiting for approval — its credit can't be used yet`;
 
 // ── Dispatch from a sales order (2026-12-30) ────────────────────────
 // Every dispatch record comes from a sales order (fromOrder: true) and its
@@ -393,6 +397,27 @@ const PICK_RESUME_MS = 7 * 24 * 3600 * 1000; // as long as the PDA carries a pic
 const newLineId = () => crypto.randomBytes(6).toString("hex");
 const liveLines = (items) => (Array.isArray(items) ? items : []).filter((li) => li && !li.removed);
 const actorOf = (req) => (req.user && (req.user.username || req.user.email)) || null;
+
+// Shipping cost and remark (user 2026-12-31).
+// Shipping cost: an order's freight, typed ex GST like the unit prices. The
+// order's GST — when it has GST — is 10% of lines + shipping, and the total
+// is lines + shipping + GST. `subtotal` stays the lines alone.
+// Remark: the dashboard's own note on an order or a credit note. It is not
+// printed on the invoice and never sent to the customer's portal.
+const MAX_SHIPPING = 1000000;
+const REMARK_MAX = 2000;
+const shippingOf = (o) => Math.max(0, round2(num(o && o.shippingCost)));
+// what a form sent → an amount of 0 or more; null when it is no usable amount
+function readShipping(v) {
+  if (v == null || v === "") return 0;
+  const x = typeof v === "number" ? v : Number(String(v).replace(/[$,\s]/g, ""));
+  if (!Number.isFinite(x) || x < 0 || x > MAX_SHIPPING) return null;
+  return round2(x);
+}
+const SHIPPING_BAD = "The shipping cost must be 0 or more";
+const cleanRemark = (v) => String(v == null ? "" : v).replace(/\r\n?/g, "\n").replace(/[ \t]+\n/g, "\n").trim().slice(0, REMARK_MAX);
+// fields of an order that stay inside the dashboard
+const HIDDEN_FROM_CUSTOMER = ["remark", "remarkAt", "remarkBy", "creditReason"];
 
 // The order's lines against its record's: Map(order line index → record
 // line index) when every line pairs with exactly one live record line —
@@ -449,6 +474,44 @@ function openPickOf(db, orderId) {
     { source: "inflow", orderId: String(orderId), status: "picking", startedAt: { $gte: new Date(Date.now() - PICK_RESUME_MS) } },
     { projection: { picker: 1, startedAt: 1 } },
   );
+}
+
+// Deleting an order (user 2026-12-30): "when there is no payment recorded
+// and nothing dispatched". For an order made in the dashboard only — one
+// from the office InFlow is that system's invoice, and most of those have no
+// dispatch record here although they were shipped. → { block: "" (it can be
+// deleted) | why not, recs: its dispatch records }
+async function orderDeleteCheck(db, order) {
+  if (!order) return { block: "Not found", recs: [] };
+  if (num(order.totalAmount) < 0 || order.isCreditNote) return { block: "A credit note is deleted on Credit Notes", recs: [] };
+  if (order.source !== "upload") return { block: "This order came from InFlow — it can't be deleted here", recs: [] };
+  if (Math.abs(num(order.paidAmount)) > 0.005 || (Array.isArray(order.payments) && order.payments.length)) {
+    return { block: "It has a payment recorded — remove the payment first", recs: [] };
+  }
+  const recs = await db
+    .collection(DISPATCH_UPLOADS)
+    .find({ linkedOrderId: order._id }, { projection: { invoiceNumber: 1, fromOrder: 1, lineItems: 1, dispatchBatches: 1 } })
+    .toArray();
+  for (const rec of recs) {
+    const units = (rec.lineItems || []).reduce((t, li) => t + num(li && li.dispatchedQty), 0);
+    if (units > 0) {
+      return { block: `${units} unit${units === 1 ? " is" : "s are"} already dispatched — an order with a dispatch can't be deleted`, recs };
+    }
+    if ((rec.dispatchBatches || []).length) {
+      return { block: "It has a recorded dispatch batch — an order with a dispatch can't be deleted", recs };
+    }
+  }
+  // a pick from the PDA: one not submitted yet, or one that was submitted
+  const open = await openPickOf(db, order._id);
+  if (open) {
+    return { block: `${open.picker || "Someone"} has an unfinished pick of this order on the PDA — it must be submitted or discarded first`, recs };
+  }
+  const picked = await db.collection(PICKS).findOne(
+    { source: "inflow", orderId: String(order._id), status: { $nin: ["picking", "discarded"] } },
+    { projection: { _id: 1 } },
+  );
+  if (picked) return { block: "It was picked on the PDA — an order with a pick can't be deleted", recs };
+  return { block: "", recs };
 }
 
 // Lines typed with a barcode only: our SKU from the SKU Mapping list.
@@ -674,7 +737,7 @@ router.get("/salesorders", VIEW_ORDERS, async (req, res) => {
       }
     }
 
-    const statusFilter = ["uninvoiced", "unpaid", "partial", "paid", "credit"].includes(req.query.status)
+    const statusFilter = ["unpaid", "partial", "paid", "credit"].includes(req.query.status)
       ? req.query.status
       : null;
     const sortField = ["invoiceDate", "totalAmount", "paidAmount", "balance", "customerName", "invoiceNumber"].includes(req.query.sort)
@@ -714,7 +777,7 @@ router.get("/salesorders", VIEW_ORDERS, async (req, res) => {
     await attachDispatchState(db, rows);
 
     // How many orders each status holds, for the page's status tabs.
-    const statusCounts = { all: 0, uninvoiced: 0, unpaid: 0, partial: 0, paid: 0, credit: 0 };
+    const statusCounts = { all: 0, unpaid: 0, partial: 0, paid: 0, credit: 0 };
     for (const g of (agg && agg.byStatus) || []) {
       if (!(g._id in statusCounts)) continue;
       statusCounts[g._id] = g.n;
@@ -761,9 +824,10 @@ async function orderWithNumber(db, invoiceNumber, exceptId) {
 
 // Two number series (2026-12-30): sales orders are ISO-<number>, credit
 // notes made in the dashboard are ICN-<number> — each with its own counter.
-const ORDER_SERIES = { prefix: ORDER_NO_PREFIX, base: ORDER_NO_BASE, counter: "salesOrder" };
+// also: a deleted order / credit note keeps its number (it is never given again)
+const ORDERS_DELETED = "inflow_salesorders_deleted";
+const ORDER_SERIES = { prefix: ORDER_NO_PREFIX, base: ORDER_NO_BASE, counter: "salesOrder", also: ORDERS_DELETED };
 const CREDIT_NO_PREFIX = "ICN-";
-// also: a deleted credit note keeps its number (it is never given again)
 const CREDIT_SERIES = { prefix: CREDIT_NO_PREFIX, base: 10000, counter: "creditNote", also: "inflow_creditnotes_deleted" };
 
 // The highest <prefix><number> a document carries (the base when there is none).
@@ -901,6 +965,9 @@ router.post("/salesorders", CREATE, async (req, res) => {
     if (!customerName) {
       return res.status(400).json({ success: false, message: "Customer is required" });
     }
+    const shippingCost = readShipping(p.shippingCost);
+    if (shippingCost == null) return res.status(400).json({ success: false, message: SHIPPING_BAD });
+    const remark = cleanRemark(p.remark);
 
     const lineItems = [];
     for (const li of Array.isArray(p.lineItems) ? p.lineItems : []) {
@@ -943,9 +1010,7 @@ router.post("/salesorders", CREATE, async (req, res) => {
 
     const subtotal = round2(lineItems.reduce((s, li) => s + li.subTotal, 0));
     const tax = round2(p.tax);
-    const totalAmount = round2(subtotal + tax);
-    // "No invoice yet" (2026-12-30): dispatched first, the prices come later
-    const uninvoiced = p.uninvoiced === true && totalAmount >= 0;
+    const totalAmount = round2(subtotal + shippingCost + tax);
     const dateRaw = p.invoiceDate != null && String(p.invoiceDate).trim() ? String(p.invoiceDate).trim() : null;
     // taken last, so an order that is refused above uses no number
     invoiceNumber = await takeNumber(db);
@@ -960,6 +1025,7 @@ router.post("/salesorders", CREATE, async (req, res) => {
       invoiceDateRaw: dateRaw,
       invoiceUrl: null,
       subtotal,
+      ...(shippingCost ? { shippingCost } : {}),
       tax,
       totalAmount,
       isCreditNote: totalAmount < 0,
@@ -967,7 +1033,7 @@ router.post("/salesorders", CREATE, async (req, res) => {
       paidAmount: 0,
       payments: [],
       source: "upload",
-      ...(uninvoiced ? { uninvoiced: true } : {}),
+      ...(remark ? { remark, remarkAt: now, remarkBy: actorOf(req) } : {}),
       createdBy: (req.user && (req.user.username || req.user.email)) || null,
       createdAt: now,
       updatedAt: now,
@@ -1012,8 +1078,8 @@ router.post("/salesorders", CREATE, async (req, res) => {
       lines: lineItems.length,
       mapped,
       subtotal,
+      shippingCost,
       totalAmount,
-      uninvoiced,
       dispatchId: (dispatch && !dispatch.error && dispatch.id) || null,
       dispatchError: (dispatch && dispatch.error) || null,
     });
@@ -1044,6 +1110,11 @@ router.get("/salesorders/:id", VIEW_ORDERS, async (req, res) => {
     const block = lineEditBlock(order, rec);
     order.linesEditable = !block;
     if (block) order.linesLockReason = block;
+    // Delete (2026-12-30): one made here, with no payment and nothing dispatched
+    order.madeHere = order.source === "upload";
+    const del = await orderDeleteCheck(db, order);
+    order.canDelete = !del.block;
+    if (del.block) order.deleteBlock = del.block;
     // an ISO- number is the system's: it is never changed (2026-12-30)
     order.numberLocked = isSystemOrderNo(order.invoiceNumber);
     (order.lineItems || []).forEach((li, i) => { if (li) li.lineKey = li.lineId || "i" + i; });
@@ -1053,6 +1124,83 @@ router.get("/salesorders/:id", VIEW_ORDERS, async (req, res) => {
   } catch (e) {
     console.error("InFlow order detail error:", e);
     return res.status(500).json({ success: false, message: "Failed to load order" });
+  }
+});
+
+// ── DELETE /inflow/salesorders/:id ──────────────────────────────────
+// An order made in the dashboard, while no payment is recorded and nothing
+// is dispatched (orderDeleteCheck). The dispatch record made with it goes
+// too; a record that was made separately and only linked goes back to
+// having no order. A copy of both is kept in inflow_salesorders_deleted,
+// and the order's number is never given again.
+router.delete("/salesorders/:id", CREATE, async (req, res) => {
+  try {
+    if (!ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ success: false, message: "Bad id" });
+    }
+    const db = await connectToDatabase();
+    const _id = new ObjectId(req.params.id);
+    const doc = await db.collection(ORDERS).findOne({ _id });
+    if (!doc) return res.status(404).json({ success: false, message: "Not found" });
+    const { block, recs } = await orderDeleteCheck(db, doc);
+    if (block) return res.status(400).json({ success: false, message: block });
+
+    const by = (req.user && (req.user.username || req.user.email)) || null;
+    const now = new Date();
+    const CHANGED = "This order changed meanwhile — open it again";
+    const ownIds = recs.filter((r) => r.fromOrder === true).map((r) => r._id);
+    const own = ownIds.length ? await db.collection(DISPATCH_UPLOADS).find({ _id: { $in: ownIds } }).toArray() : [];
+    const { _id: originalId, ...rest } = doc;
+    const kept = await db
+      .collection(ORDERS_DELETED)
+      .insertOne({ ...rest, originalId, dispatchRecords: own, deletedAt: now, deletedBy: by });
+    const removed = [];
+    const putBack = async () => {
+      if (removed.length) await db.collection(DISPATCH_UPLOADS).insertMany(removed);
+      await db.collection(ORDERS_DELETED).deleteOne({ _id: kept.insertedId });
+    };
+    // its own dispatch record — only while still untouched (a batch or a pick
+    // recorded in this very moment keeps everything)
+    for (const rec of own) {
+      const r = await db.collection(DISPATCH_UPLOADS).deleteOne({
+        _id: rec._id,
+        linkedOrderId: _id,
+        "dispatchBatches.0": { $exists: false },
+        lineItems: { $not: { $elemMatch: { dispatchedQty: { $gt: 0 } } } },
+      });
+      if (!r.deletedCount) {
+        await putBack();
+        return res.status(409).json({ success: false, message: CHANGED });
+      }
+      removed.push(rec);
+    }
+    // the order — only while still without a payment
+    const r = await db.collection(ORDERS).deleteOne({
+      _id,
+      source: "upload",
+      totalAmount: { $not: { $lt: 0 } },
+      paidAmount: { $in: [0, null] },
+      "payments.0": { $exists: false },
+    });
+    if (!r.deletedCount) {
+      await putBack();
+      return res.status(409).json({ success: false, message: CHANGED });
+    }
+    // a record made separately and only linked: back to having no order
+    const un = await db.collection(DISPATCH_UPLOADS).updateMany(
+      { linkedOrderId: _id },
+      { $set: { linkedOrderId: null, linkedInvoiceNumber: null, linkedCustomNumber: null, linkedAt: null, linkedBy: null, updatedAt: now } },
+    );
+    console.log(`InFlow order ${doc.invoiceNumber} deleted by ${by || "?"}: ${doc.customerName}, ${doc.totalAmount}, ${removed.length} dispatch record(s) with it`);
+    return res.json({
+      success: true,
+      invoiceNumber: doc.invoiceNumber,
+      dispatchDeleted: removed.length,
+      dispatchUnlinked: (un && un.modifiedCount) || 0,
+    });
+  } catch (e) {
+    console.error("InFlow order delete error:", e);
+    return res.status(500).json({ success: false, message: "Failed to delete the order" });
   }
 });
 
@@ -1240,6 +1388,54 @@ router.put("/salesorders/:id/custom-number", CREATE, async (req, res) => {
   }
 });
 
+// ── PUT /inflow/salesorders/:id/remark ──────────────────────────────
+// ── PUT /inflow/creditnotes/:id/remark ──────────────────────────────
+// The remark of an order / a credit note (user 2026-12-31). Body { remark };
+// blank removes it. For any order or credit note — also a paid one, and one
+// from the office InFlow (a repeat webhook leaves it alone). It changes no
+// money and is not what Edit order guards on, so updatedAt stays as it is.
+// A credit note's needs the permission that makes one (payment).
+const saveRemark = (forCredit) => async (req, res) => {
+  try {
+    if (!ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ success: false, message: "Bad id" });
+    }
+    const raw = (req.body || {}).remark;
+    if (raw != null && typeof raw !== "string") {
+      return res.status(400).json({ success: false, message: "Bad remark" });
+    }
+    if (String(raw == null ? "" : raw).trim().length > REMARK_MAX) {
+      return res.status(400).json({ success: false, message: `The remark is too long (${REMARK_MAX.toLocaleString("en-AU")} characters at most)` });
+    }
+    const remark = cleanRemark(raw);
+    const db = await connectToDatabase();
+    const col = db.collection(ORDERS);
+    const _id = new ObjectId(req.params.id);
+    const doc = await col.findOne({ _id }, { projection: { invoiceNumber: 1, totalAmount: 1, remark: 1, creditReason: 1 } });
+    if (!doc) return res.status(404).json({ success: false, message: "Not found" });
+    if (num(doc.totalAmount) < 0 !== forCredit) {
+      return res.status(400).json({
+        success: false,
+        message: forCredit ? `${doc.invoiceNumber} is not a credit note` : "A credit note's remark is changed on Credit Notes",
+      });
+    }
+    const previous = doc.remark || doc.creditReason || "";
+    if (previous === remark) return res.json({ success: true, remark, changed: false });
+    const stamp = { remarkAt: new Date(), remarkBy: actorOf(req) };
+    // what "Reason" held on a credit note is the remark now
+    await col.updateOne(
+      { _id },
+      remark ? { $set: { remark, ...stamp }, $unset: { creditReason: "" } } : { $set: stamp, $unset: { remark: "", creditReason: "" } },
+    );
+    return res.json({ success: true, remark, changed: true, previous, ...stamp });
+  } catch (e) {
+    console.error("InFlow remark error:", e);
+    return res.status(500).json({ success: false, message: "Failed to save the remark" });
+  }
+};
+router.put("/salesorders/:id/remark", CREATE, saveRemark(false));
+router.put("/creditnotes/:id/remark", PAY, saveRemark(true));
+
 // ── PUT /inflow/salesorders/:id/prices ──────────────────────────────
 // Line prices of an UNPAID order (user 2026-12-18): no payment or credit of
 // any kind recorded, not a credit note. Body: { lines: [{ index, sku,
@@ -1308,8 +1504,10 @@ router.put("/salesorders/:id/prices", CREATE, async (req, res) => {
     }
 
     const subtotal = round2(num(order.subtotal) + delta);
-    const tax = body.includeTax ? round2(subtotal * 0.1) : 0;
-    const totalAmount = round2(subtotal + tax);
+    // the order's shipping cost is not changed here, but it is part of the sums
+    const shippingCost = shippingOf(order);
+    const tax = body.includeTax ? round2((subtotal + shippingCost) * 0.1) : 0;
+    const totalAmount = round2(subtotal + shippingCost + tax);
     if (!edited.length && tax === round2(order.tax)) {
       return res.json({ success: true, changed: false, subtotal: round2(order.subtotal), tax: round2(order.tax), totalAmount: round2(order.totalAmount) });
     }
@@ -1353,13 +1551,12 @@ router.put("/salesorders/:id/prices", CREATE, async (req, res) => {
 // Change an order made in the dashboard (user 2026-12-30): add and remove
 // lines, change quantities and prices — until a payment is recorded. Body:
 // { updatedAt, lines: [{ key?, sku, imbSku, description, quantity,
-// unitPrice }], includeTax, invoice?, invoiceDate? } — the whole new list;
+// unitPrice }], includeTax, shippingCost? } — the whole new list;
 // key = the line's lineKey from GET (none = a new line); updatedAt = the
 // order's, as read. A quantity can't go under what is dispatched, a line
 // with a dispatch can't be removed or become another item, and nothing
 // changes while a PDA pick of the order is unfinished. The dispatch record
-// follows (syncDispatchLines). invoice: true turns an Uninvoiced order into
-// a normal unpaid one, dated invoiceDate (dd/mm/yyyy; today when blank).
+// follows (syncDispatchLines).
 const MAX_ORDER_LINES = 2000;
 const MAX_LINE_QTY = 1000000;
 router.put("/salesorders/:id/lines", CREATE, async (req, res) => {
@@ -1378,6 +1575,10 @@ router.put("/salesorders/:id/lines", CREATE, async (req, res) => {
     if (typeof body.includeTax !== "boolean") {
       return res.status(400).json({ success: false, message: "Say whether GST is included" });
     }
+    // shipping cost: only when the page sent one (an older page does not) —
+    // otherwise the order keeps what it has
+    const sentShipping = "shippingCost" in body ? readShipping(body.shippingCost) : undefined;
+    if (sentShipping === null) return res.status(400).json({ success: false, message: SHIPPING_BAD });
 
     const db = await connectToDatabase();
     const col = db.collection(ORDERS);
@@ -1493,11 +1694,12 @@ router.put("/salesorders/:id/lines", CREATE, async (req, res) => {
     await stampMappedSkus(db, added);
 
     const subtotal = round2(next.reduce((s, li) => s + num(li.subTotal), 0));
-    const tax = body.includeTax ? round2(subtotal * 0.1) : 0;
-    const totalAmount = round2(subtotal + tax);
-    const invoicing = body.invoice === true && order.uninvoiced === true;
+    const shipWas = shippingOf(order);
+    const shippingCost = sentShipping === undefined ? shipWas : sentShipping;
+    const tax = body.includeTax ? round2((subtotal + shippingCost) * 0.1) : 0;
+    const totalAmount = round2(subtotal + shippingCost + tax);
     const newIds = cur.some((c) => !c.li.lineId);
-    if (!added.length && !removed.length && !changed.length && !invoicing && !newIds && tax === round2(order.tax)) {
+    if (!added.length && !removed.length && !changed.length && !newIds && tax === round2(order.tax) && shippingCost === shipWas) {
       return res.json({
         success: true,
         changed: false,
@@ -1521,15 +1723,8 @@ router.put("/salesorders/:id/lines", CREATE, async (req, res) => {
     }
 
     const set = { lineItems: next, subtotal, tax, totalAmount, isCreditNote: false, updatedAt: now };
+    if (shippingCost || shipWas) set.shippingCost = shippingCost;
     const update = { $set: set };
-    if (invoicing) {
-      const raw = body.invoiceDate != null && String(body.invoiceDate).trim() ? String(body.invoiceDate).trim() : null;
-      set.invoiceDate = parseDMY(raw) || new Date(now.getFullYear(), now.getMonth(), now.getDate());
-      set.invoiceDateRaw = raw;
-      set.invoicedAt = now;
-      set.invoicedBy = by;
-      update.$unset = { uninvoiced: "" };
-    }
     const strip = (l) => ({ lineId: l.lineId, sku: l.sku || "", imbSku: l.imbSku || "", description: l.description || "", quantity: num(l.quantity), unitPrice: round2(l.unitPrice) });
     update.$push = {
       lineEdits: {
@@ -1538,10 +1733,10 @@ router.put("/salesorders/:id/lines", CREATE, async (req, res) => {
         added: added.slice(0, 500).map(strip),
         removed: removed.slice(0, 500),
         changed: changed.slice(0, 500),
+        ...(shippingCost !== shipWas ? { shippingCost: { from: shipWas, to: shippingCost } } : {}),
         subtotal: { from: round2(order.subtotal), to: subtotal },
         tax: { from: round2(order.tax), to: tax },
         totalAmount: { from: round2(order.totalAmount), to: totalAmount },
-        ...(invoicing ? { invoiced: true } : {}),
       },
     };
     // only while still unpaid and unchanged since it was read
@@ -1562,8 +1757,8 @@ router.put("/salesorders/:id/lines", CREATE, async (req, res) => {
       added: added.length,
       removed: removed.length,
       changedLines: changed.length,
-      invoiced: invoicing,
       subtotal,
+      shippingCost,
       tax,
       totalAmount,
       dispatch,
@@ -1576,6 +1771,7 @@ router.put("/salesorders/:id/lines", CREATE, async (req, res) => {
 
 // ── GET /inflow/salesorders/:id/credits ─────────────────────────────
 // Credit notes for THIS order's customer that still have credit to apply.
+// One waiting for approval is not offered.
 // available = paidAmount - totalAmount  (credit consumed lowers paidAmount).
 router.get("/salesorders/:id/credits", PAY, async (req, res) => {
   try {
@@ -1593,7 +1789,7 @@ router.get("/salesorders/:id/credits", PAY, async (req, res) => {
     const docs = await db
       .collection(ORDERS)
       .find(
-        { customerName: name, totalAmount: { $lt: 0 } },
+        { customerName: name, totalAmount: { $lt: 0 }, pendingApproval: { $ne: true } },
         { projection: { invoiceNumber: 1, invoiceDate: 1, invoiceDateRaw: 1, vendor: 1, totalAmount: 1, paidAmount: 1 } },
       )
       .toArray();
@@ -1663,9 +1859,8 @@ router.post("/salesorders/:id/payment", PAY, async (req, res) => {
     const by = (req.user && (req.user.username || req.user.email)) || null;
     const byId = req.user ? req.user._id : null;
 
-    const order = await col.findOne({ _id }, { projection: { customerName: 1, invoiceNumber: 1, uninvoiced: 1 } });
+    const order = await col.findOne({ _id }, { projection: { customerName: 1, invoiceNumber: 1 } });
     if (!order) return res.status(404).json({ success: false, message: "Not found" });
-    if (order.uninvoiced === true) return res.status(400).json({ success: false, message: NOT_INVOICED_MSG });
 
     const payments = [];
     const cnUpdates = [];
@@ -1689,7 +1884,7 @@ router.post("/salesorders/:id/payment", PAY, async (req, res) => {
       const cnDocs = await col
         .find(
           { _id: { $in: credits.map((c) => c.creditNoteId) } },
-          { projection: { invoiceNumber: 1, customerName: 1, totalAmount: 1, paidAmount: 1 } },
+          { projection: { invoiceNumber: 1, customerName: 1, totalAmount: 1, paidAmount: 1, pendingApproval: 1 } },
         )
         .toArray();
       const cnMap = new Map(cnDocs.map((d) => [String(d._id), d]));
@@ -1701,6 +1896,9 @@ router.post("/salesorders/:id/payment", PAY, async (req, res) => {
         }
         if (cn.customerName !== order.customerName) {
           return res.status(400).json({ success: false, message: "Credit note belongs to another customer." });
+        }
+        if (cn.pendingApproval === true) {
+          return res.status(400).json({ success: false, message: creditPendingMsg(cn.invoiceNumber) + "." });
         }
         const available = num(cn.paidAmount) - num(cn.totalAmount);
         if (c.amount > available + 0.005) {
@@ -1841,11 +2039,12 @@ router.get("/customers", VIEW_CUSTOMERS, async (req, res) => {
       .collection(ORDERS)
       .aggregate([
         { $match: match },
-        // an Uninvoiced order (2026-12-30) counts as an order, not as money
+        // a credit note waiting for approval (2026-12-30) counts as a
+        // document, not as money
         {
           $addFields: {
-            totalAmount: { $cond: [{ $eq: ["$uninvoiced", true] }, 0, { $ifNull: ["$totalAmount", 0] }] },
-            paidAmount: { $cond: [{ $eq: ["$uninvoiced", true] }, 0, { $ifNull: ["$paidAmount", 0] }] },
+            totalAmount: { $cond: [NOT_MONEY_YET, 0, { $ifNull: ["$totalAmount", 0] }] },
+            paidAmount: { $cond: [NOT_MONEY_YET, 0, { $ifNull: ["$paidAmount", 0] }] },
           },
         },
         {
@@ -2446,7 +2645,7 @@ const mailCustomerOf = (db, order) => mailPartyOf(db, CUSTOMERS, order.customerI
 
 // Why an order can't be emailed yet ("" when it can).
 function mailNotReadyReason(order, vendor) {
-  if (order && order.uninvoiced === true) return NOT_INVOICED_MSG;
+  if (order && order.pendingApproval === true) return "This credit note is waiting for approval — it can't be emailed yet";
   const name = (vendor && vendor.name) || order.vendor || "";
   if (!name) return "This order has no vendor, so there is no account to send it from.";
   if (vendorMail.view(vendor && vendor.emailSettings).ready) return "";
@@ -2460,6 +2659,10 @@ function invoiceEmailDraft(order, vendor, customer) {
   const paid = num(order.paidAmount);
   const credit = total < 0;
   const number = String(order.invoiceNumber || "").trim();
+  // the email title carries the order's ref (custom number) after the
+  // number: "ISO-10003-(PO 77)" (user 2026-12-31)
+  const ref = String(order.customNumber || "").replace(/\s+/g, " ").trim();
+  const titleNumber = ref ? number + "-(" + ref + ")" : number;
   const fromName = m.displayName || (vendor && vendor.name) || order.vendor || "";
   // the customer's contact person, when its invoice details name one
   const contact = String((customer && customer.invoiceDetails && customer.invoiceDetails.contact) || "").split(/\r?\n/)[0].trim();
@@ -2475,7 +2678,7 @@ function invoiceEmailDraft(order, vendor, customer) {
   }
   lines.push("", "Kind regards,", fromName);
   return {
-    subject: (credit ? "Credit Note " : "Invoice ") + number + (fromName ? " from " + fromName : ""),
+    subject: (credit ? "Credit Note " : "Invoice ") + titleNumber + (fromName ? " from " + fromName : ""),
     body: lines.join("\n"),
     fileName: (credit ? "CreditNote-" : "Invoice-") + (number || "invoice").replace(/[\\/:*?"<>|]+/g, "_") + ".pdf",
   };
@@ -2851,26 +3054,26 @@ router.delete("/customers/:name/portal/users/:userId", PORTAL, async (req, res) 
 
 // ── Customer statement ──────────────────────────────────────────────
 // Build { summary, orders } for one customer name.
-// An Uninvoiced order (2026-12-30) is not money yet: it never counts in the
-// sums, and the customer's own statement (portal: true) leaves it out — its
-// dispatch still shows under the customer's dispatch list.
+// A credit note waiting for approval is not money yet: out of the sums, and
+// not on the customer's own statement (portal: true) until it is approved.
 async function buildStatement(db, name, opts = {}) {
   const orders = await db
     .collection(ORDERS)
     .aggregate([
-      { $match: { customerName: name, ...(opts.portal ? { uninvoiced: { $ne: true } } : {}) } },
+      { $match: { customerName: name, ...(opts.portal ? { pendingApproval: { $ne: true } } : {}) } },
       { $addFields: DERIVED },
       { $sort: { invoiceDate: -1, _id: -1 } },
       { $project: { payments: 0, lineItems: 0, emailLog: 0, emailedAt: 0, emailedTo: 0 } },
     ])
     .toArray();
+  if (opts.portal) for (const o of orders) for (const k of HIDDEN_FROM_CUSTOMER) delete o[k];
   orders.forEach(withPdf);
   // Dispatch progress per order, so Order History can show it alongside
   // the payment status.
   await attachDispatchState(db, orders);
   let invoiced = 0, credits = 0, paid = 0, totalAmount = 0;
   orders.forEach((o) => {
-    if (o.uninvoiced === true) return;
+    if (o.pendingApproval === true) return;
     const t = num(o.totalAmount);
     totalAmount += t;
     paid += num(o.paidAmount);
@@ -3093,7 +3296,7 @@ router.get("/customers/:name/payments", VIEW_CUSTOMERS, async (req, res) => {
       .collection(ORDERS)
       .find(
         { customerName: name },
-        { projection: { invoiceNumber: 1, vendor: 1, invoiceDate: 1, invoiceDateRaw: 1, totalAmount: 1, paidAmount: 1, payments: 1 } },
+        { projection: { invoiceNumber: 1, vendor: 1, invoiceDate: 1, invoiceDateRaw: 1, totalAmount: 1, paidAmount: 1, payments: 1, pendingApproval: 1 } },
       )
       .toArray();
     const payments = [];
@@ -3122,7 +3325,8 @@ router.get("/customers/:name/payments", VIEW_CUSTOMERS, async (req, res) => {
       }
       const total = num(o.totalAmount);
       const left = round2(num(o.paidAmount) - total);
-      if (left > 0) {
+      // a credit note waiting for approval is not credit to use yet
+      if (left > 0 && o.pendingApproval !== true) {
         availableCredit += left;
         credits.push({
           orderId: o._id,
@@ -3218,9 +3422,9 @@ router.get("/statement/order/:id", STATEMENT, async (req, res) => {
     const [order] = await db
       .collection(ORDERS)
       .aggregate([
-        { $match: { _id: new ObjectId(req.params.id), customerName: name, uninvoiced: { $ne: true } } },
+        { $match: { _id: new ObjectId(req.params.id), customerName: name, pendingApproval: { $ne: true } } },
         { $addFields: DERIVED },
-        { $project: { payments: 0, emailLog: 0, emailedAt: 0, emailedTo: 0, lineEdits: 0 } },
+        { $project: { payments: 0, emailLog: 0, emailedAt: 0, emailedTo: 0, lineEdits: 0, remark: 0, remarkAt: 0, remarkBy: 0, creditReason: 0 } },
       ])
       .toArray();
     if (!order) return res.status(404).json({ success: false, message: "Not found" });
@@ -4153,7 +4357,7 @@ router.get("/salesorders/:id/pick-sheet", VIEW_ORDERS, async (req, res) => {
     const _id = new ObjectId(req.params.id);
     const order = await db
       .collection(ORDERS)
-      .findOne({ _id }, { projection: { invoiceNumber: 1, customNumber: 1, customerName: 1, invoiceDate: 1, invoiceDateRaw: 1, uninvoiced: 1 } });
+      .findOne({ _id }, { projection: { invoiceNumber: 1, customNumber: 1, customerName: 1, invoiceDate: 1, invoiceDateRaw: 1 } });
     if (!order) return res.status(404).json({ success: false, message: "Order not found" });
     const rec = await db.collection(DISPATCH_UPLOADS).findOne({ linkedOrderId: _id });
     if (!rec) {
@@ -4570,8 +4774,8 @@ router.post("/dispatch/manual", VIEW_ORDERS, async (req, res) => {
 
 // ── POST /inflow/dispatch/manual/:id/order ──────────────────────────
 // An OLD record without a sales order (made before 2026-12-30) gets one: an
-// Uninvoiced order with the record's lines at price 0, for the admin to
-// price later. Body: { customerName?, vendor, customNumber? } — the customer
+// order with the record's lines at price 0, for the admin to price with
+// Edit order. Body: { customerName?, vendor, customNumber? } — the customer
 // defaults to the record's. The order gets the next ISO- number like any
 // order (2026-12-30); the record's title becomes its custom number unless
 // another (or none: "") is given.
@@ -4649,7 +4853,6 @@ router.post("/dispatch/manual/:id/order", CREATE, async (req, res) => {
       paidAmount: 0,
       payments: [],
       source: "upload",
-      uninvoiced: true,
       fromDispatchId: rec._id,
       createdBy: by,
       createdAt: now,
@@ -5006,10 +5209,17 @@ router.delete("/dispatch/manual/:id", VIEW_ORDERS, async (req, res) => {
 //
 // Making or deleting one is a money decision: it needs the payment
 // permission (inflow:order:payment), like Apply Credit.
+//
+// Approval (user 2026-12-30): one made in the dashboard starts as Pending
+// (pendingApproval: true) and gives no credit until it is approved — not in
+// Apply Credit, not in a customer's Available Credit or balance, not on the
+// customer's own statement, and it can't be emailed. Approving
+// (inflow:credit:approve) takes the mark off and stamps approvedAt / By. A
+// credit note without the mark is an approved one: every one that came from
+// the office InFlow, and all made before this.
 
 const CREDIT_DELETED = CREDIT_SERIES.also;
 const GST_RATE = 0.1;
-const CREDIT_REASON_MAX = 500;
 
 const normKey = (v) => String(v == null ? "" : v).replace(/\s+/g, " ").trim().toLowerCase();
 
@@ -5017,6 +5227,8 @@ const normKey = (v) => String(v == null ? "" : v).replace(/\s+/g, " ").trim().to
 // orders (applying lowers paidAmount) and what is left.
 function creditFigures(o) {
   const creditAmount = round2(-num(o.totalAmount));
+  // waiting for approval: none of it can be used yet
+  if (o.pendingApproval === true) return { creditAmount, applied: 0, available: 0, state: "pending" };
   const available = Math.max(0, round2(num(o.paidAmount) - num(o.totalAmount)));
   const applied = Math.max(0, round2(creditAmount - available));
   const state = available <= 0.005 ? "used" : applied > 0.005 ? "partial" : "open";
@@ -5146,7 +5358,7 @@ async function knownCustomer(db, customerName) {
 
 // ── GET /inflow/creditnotes ─────────────────────────────────────────
 // The credit notes: filters customer, vendor, search, dateFrom / dateTo,
-// state = available (credit left) | used.
+// state = pending (waiting for approval) | available (credit left) | used.
 router.get("/creditnotes", VIEW_ORDERS, async (req, res) => {
   try {
     const db = await connectToDatabase();
@@ -5170,7 +5382,7 @@ router.get("/creditnotes", VIEW_ORDERS, async (req, res) => {
         match.invoiceDate.$lte = d;
       }
     }
-    const state = ["available", "used"].includes(req.query.state) ? req.query.state : null;
+    const state = ["pending", "available", "used"].includes(req.query.state) ? req.query.state : null;
     const sortField = ["invoiceDate", "creditAmount", "applied", "available", "customerName", "invoiceNumber"].includes(req.query.sort)
       ? req.query.sort
       : "invoiceDate";
@@ -5178,8 +5390,14 @@ router.get("/creditnotes", VIEW_ORDERS, async (req, res) => {
 
     const total = { $ifNull: ["$totalAmount", 0] };
     const paid = { $ifNull: ["$paidAmount", 0] };
+    const pending = { $eq: ["$pendingApproval", true] };
     const onlyState = state
-      ? [{ $match: { available: state === "available" ? { $gt: 0.005 } : { $lte: 0.005 } } }]
+      ? [{
+          $match:
+            state === "pending"
+              ? { pendingApproval: true }
+              : { pendingApproval: { $ne: true }, available: state === "available" ? { $gt: 0.005 } : { $lte: 0.005 } },
+        }]
       : [];
     const [agg] = await db
       .collection(ORDERS)
@@ -5188,7 +5406,8 @@ router.get("/creditnotes", VIEW_ORDERS, async (req, res) => {
         {
           $addFields: {
             creditAmount: { $multiply: [-1, total] },
-            available: { $max: [0, { $subtract: [paid, total] }] },
+            // nothing of a pending one can be used
+            available: { $cond: [pending, 0, { $max: [0, { $subtract: [paid, total] }] }] },
             lineItemCount: { $size: { $ifNull: ["$lineItems", []] } },
             // lines the customer had never ordered when the note was made
             neverOrderedCount: {
@@ -5202,7 +5421,14 @@ router.get("/creditnotes", VIEW_ORDERS, async (req, res) => {
         {
           $facet: {
             // counted before the state filter: the tabs show every state
-            byState: [{ $group: { _id: { $gt: ["$available", 0.005] }, n: { $sum: 1 } } }],
+            byState: [
+              {
+                $group: {
+                  _id: { $cond: [pending, "pending", { $cond: [{ $gt: ["$available", 0.005] }, "available", "used"] }] },
+                  n: { $sum: 1 },
+                },
+              },
+            ],
             rows: [
               ...onlyState,
               { $sort: { [sortField]: sortDir, _id: -1 } },
@@ -5220,9 +5446,9 @@ router.get("/creditnotes", VIEW_ORDERS, async (req, res) => {
       const f = creditFigures(o);
       return withPdf({ ...o, ...f, madeHere: o.source === "upload" });
     });
-    const stateCounts = { all: 0, available: 0, used: 0 };
+    const stateCounts = { all: 0, pending: 0, available: 0, used: 0 };
     for (const g of (agg && agg.byState) || []) {
-      stateCounts[g._id ? "available" : "used"] += g.n;
+      if (g._id in stateCounts) stateCounts[g._id] += g.n;
       stateCounts.all += g.n;
     }
     return res.json({
@@ -5295,13 +5521,14 @@ router.post("/creditnotes/check", PAY, async (req, res) => {
 
 // ── POST /inflow/creditnotes — make a credit note ───────────────────
 // Body: { customerName, vendor, invoiceDate (dd/mm/yyyy), customNumber,
-// reason, includeTax, lineItems: [{ sku, imbSku, description, quantity,
+// remark, includeTax, lineItems: [{ sku, imbSku, description, quantity,
 // unitPrice }] } — quantities and prices typed as positive numbers. Saved in
 // InFlow's shape: each line a negative quantity, the totals negative. The
 // number is the next ICN- number. A line the customer never ordered is kept
 // with neverOrdered: true — a label, never a refusal (user 2026-12-30: they
 // may have bought it on another platform of ours, or we take back something
-// we never sold them).
+// we never sold them). It is saved as Pending: its credit can be used once
+// it is approved (POST /creditnotes/:id/approve).
 router.post("/creditnotes", PAY, async (req, res) => {
   try {
     const p = req.body || {};
@@ -5377,7 +5604,8 @@ router.post("/creditnotes", PAY, async (req, res) => {
     await stampMappedSkus(db, lineItems);
 
     const customNumber = cleanCustomNo(p.customNumber);
-    const reason = String(p.reason == null ? "" : p.reason).replace(/\s+/g, " ").trim().slice(0, CREDIT_REASON_MAX);
+    // the remark (2026-12-31) — what "Reason" was; a page opened before still sends reason
+    const remark = cleanRemark(p.remark != null && String(p.remark).trim() ? p.remark : p.reason);
     const dateRaw = p.invoiceDate != null && String(p.invoiceDate).trim() ? String(p.invoiceDate).trim() : null;
     const by = (req.user && (req.user.username || req.user.email)) || null;
     let invoiceNumber = await takeCreditNumber(db);
@@ -5395,7 +5623,8 @@ router.post("/creditnotes", PAY, async (req, res) => {
       tax,
       totalAmount,
       isCreditNote: true,
-      ...(reason ? { creditReason: reason } : {}),
+      pendingApproval: true,
+      ...(remark ? { remark, remarkAt: now, remarkBy: by } : {}),
       lineItems,
       paidAmount: 0,
       payments: [],
@@ -5430,10 +5659,54 @@ router.post("/creditnotes", PAY, async (req, res) => {
       tax,
       totalAmount,
       creditAmount: round2(-totalAmount),
+      pending: true,
     });
   } catch (e) {
     console.error("InFlow create credit note error:", e);
     return res.status(500).json({ success: false, message: "Failed to create the credit note" });
+  }
+});
+
+// ── POST /inflow/creditnotes/:id/approve ────────────────────────────
+// A Pending credit note becomes credit the customer can use. Once.
+router.post("/creditnotes/:id/approve", APPROVE_CREDIT, async (req, res) => {
+  try {
+    if (!ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ success: false, message: "Bad id" });
+    }
+    const db = await connectToDatabase();
+    const _id = new ObjectId(req.params.id);
+    const doc = await db
+      .collection(ORDERS)
+      .findOne({ _id }, { projection: { invoiceNumber: 1, customerName: 1, totalAmount: 1, pendingApproval: 1 } });
+    if (!doc) return res.status(404).json({ success: false, message: "Not found" });
+    if (!(num(doc.totalAmount) < 0)) {
+      return res.status(400).json({ success: false, message: `${doc.invoiceNumber} is not a credit note` });
+    }
+    if (doc.pendingApproval !== true) {
+      return res.status(400).json({ success: false, message: `${doc.invoiceNumber} is already approved`, alreadyApproved: true });
+    }
+    const by = (req.user && (req.user.username || req.user.email)) || null;
+    const now = new Date();
+    // still a pending credit note? (deleted or approved in this very moment)
+    const r = await db.collection(ORDERS).updateOne(
+      { _id, totalAmount: { $lt: 0 }, pendingApproval: true },
+      { $unset: { pendingApproval: "" }, $set: { approvedAt: now, approvedBy: by, updatedAt: now } },
+    );
+    if (!r.modifiedCount) {
+      return res.status(409).json({ success: false, message: "This credit note changed meanwhile — open it again" });
+    }
+    console.log(`InFlow credit note ${doc.invoiceNumber} approved by ${by || "?"}: ${doc.customerName}, ${doc.totalAmount}`);
+    return res.json({
+      success: true,
+      invoiceNumber: doc.invoiceNumber,
+      creditAmount: round2(-num(doc.totalAmount)),
+      approvedAt: now,
+      approvedBy: by,
+    });
+  } catch (e) {
+    console.error("InFlow credit note approve error:", e);
+    return res.status(500).json({ success: false, message: "Failed to approve the credit note" });
   }
 });
 
@@ -5466,6 +5739,9 @@ router.get("/creditnotes/:id", VIEW_ORDERS, async (req, res) => {
     }
     Object.assign(note, creditFigures(note));
     note.madeHere = note.source === "upload";
+    // one made before 2026-12-31 carries its note as creditReason
+    note.remark = note.remark || note.creditReason || "";
+    delete note.creditReason;
     note.numberLocked = isSystemOrderNo(note.invoiceNumber);
     const time = (d) => (d ? new Date(d).getTime() || 0 : 0);
     note.applications = (Array.isArray(note.creditApplications) ? note.creditApplications : [])
