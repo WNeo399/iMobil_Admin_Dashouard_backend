@@ -139,7 +139,7 @@ function cleanDetails(src, keys) {
   return out;
 }
 async function findParty(db, coll, id, name) {
-  const proj = { projection: { name: 1, invoiceDetails: 1, phone: 1, address: 1 } };
+  const proj = { projection: { name: 1, invoiceDetails: 1, phone: 1, address: 1, contactName: 1 } };
   if (id && ObjectId.isValid(String(id))) {
     const d = await db.collection(coll).findOne({ _id: new ObjectId(String(id)) }, proj);
     if (d) return d;
@@ -159,7 +159,7 @@ async function invoiceParties(db, order) {
     // details leave blank: address → billing address, phone → phone.
     customer: {
       name: order.customerName || (c && c.name) || "",
-      ...cleanDetails({ billingAddress: c && c.address, phone: c && c.phone }, PARTY_FIELDS.customer),
+      ...cleanDetails({ billingAddress: c && c.address, phone: c && c.phone, contact: c && c.contactName }, PARTY_FIELDS.customer),
       ...cleanDetails(c && c.invoiceDetails, PARTY_FIELDS.customer),
     },
   };
@@ -178,7 +178,18 @@ const CUSTOMER_PRICE_LISTS = {
   svip: { label: "SVIP", field: "priceSvip" },
   wholesale: { label: "Wholesale", field: "priceWholesale" },
 };
-const CUSTOMER_FIELDS = { phone: 60, email: 200, address: 500, remark: 2000 };
+// contactName (user 2026-12-31): the person we deal with — the invoice's
+// "contact" and the greeting of an emailed invoice. email holds one or
+// SEVERAL addresses (same day), kept as "a@x.com, b@y.com": an emailed
+// invoice goes to all of them unless some are taken off in the dialog.
+const CUSTOMER_FIELDS = { contactName: 100, phone: 60, email: 600, address: 500, remark: 2000 };
+const CUSTOMER_FIELD_LABELS = { contactName: "The contact name" };
+const CUSTOMER_EMAILS_MAX = 5;
+// a customer's addresses as a list
+const customerEmails = (d) => {
+  const r = vendorMail.addressList(d && d.email, 50);
+  return r.list || [];
+};
 // Payment terms (user 2026-12-31): each customer has one of these, in days.
 // A new order takes its customer's; it can be changed on the order.
 const PAYMENT_TERM_DAYS = [10, 15, 30, 60];
@@ -257,7 +268,9 @@ function customerView(doc) {
   return {
     id: d._id || null,
     phone: d.phone || "",
-    email: d.email || "",
+    contactName: d.contactName || "",
+    email: customerEmails(d).join(", ") || d.email || "",
+    emails: customerEmails(d),
     address: d.address || "",
     remark: d.remark || "",
     priceList: pl,
@@ -279,9 +292,14 @@ function customerFieldsOf(body) {
   const unset = {};
   for (const [k, max] of Object.entries(CUSTOMER_FIELDS)) {
     if (!(k in b)) continue;
-    const v = String(b[k] == null ? "" : b[k]).trim();
-    if (v.length > max) return { error: `${k[0].toUpperCase() + k.slice(1)} is too long (${max} characters at most)` };
-    if (k === "email" && v && !EMAIL_RE.test(v)) return { error: "That email address doesn't look right" };
+    let v = (Array.isArray(b[k]) ? b[k].join(", ") : String(b[k] == null ? "" : b[k])).trim();
+    if (k === "contactName") v = v.replace(/\s+/g, " ");
+    if (v.length > max) return { error: `${CUSTOMER_FIELD_LABELS[k] || k[0].toUpperCase() + k.slice(1)} is too long (${max} characters at most)` };
+    if (k === "email" && v) {
+      const list = vendorMail.addressList(v, CUSTOMER_EMAILS_MAX);
+      if (list.error) return { error: "Email: " + list.error };
+      v = list.list.join(", ");
+    }
     if (v) set[k] = v;
     else unset[k] = "";
   }
@@ -2454,7 +2472,7 @@ router.get("/customers", VIEW_CUSTOMERS, async (req, res) => {
     const custDocs = await db
       .collection(CUSTOMERS)
       .find(custMatch, {
-        projection: { name: 1, nameLower: 1, portalEnabled: 1, phone: 1, email: 1, address: 1, remark: 1, priceList: 1, defaultVendor: 1, paymentTermDays: 1, discountPercent: 1 },
+        projection: { name: 1, nameLower: 1, portalEnabled: 1, contactName: 1, phone: 1, email: 1, address: 1, remark: 1, priceList: 1, defaultVendor: 1, paymentTermDays: 1, discountPercent: 1 },
       })
       .limit(1000)
       .toArray();
@@ -3073,7 +3091,7 @@ async function mailTargetUser(db, req, mustExist) {
   }
   return { key };
 }
-const mailCustomerOf = (db, order) => mailPartyOf(db, CUSTOMERS, order.customerId, order.customerName, { email: 1, invoiceDetails: 1 });
+const mailCustomerOf = (db, order) => mailPartyOf(db, CUSTOMERS, order.customerId, order.customerName, { email: 1, contactName: 1, invoiceDetails: 1 });
 
 // Why an order can't be emailed yet ("" when it can).
 function mailNotReadyReason(order, vendor) {
@@ -3097,7 +3115,7 @@ function invoiceEmailDraft(order, vendor, customer) {
   const titleNumber = ref ? number + "-(" + ref + ")" : number;
   const fromName = m.displayName || (vendor && vendor.name) || order.vendor || "";
   // the customer's contact person, when its invoice details name one
-  const contact = String((customer && customer.invoiceDetails && customer.invoiceDetails.contact) || "").split(/\r?\n/)[0].trim();
+  const contact = String((customer && (customer.contactName || (customer.invoiceDetails && customer.invoiceDetails.contact))) || "").split(/\r?\n/)[0].trim();
   const greet = (contact && !/[0-9@]/.test(contact) ? contact : "") || order.customerName || (customer && customer.name) || "";
   const lines = [greet ? "Hi " + greet + "," : "Hi,", ""];
   if (credit) {
@@ -3297,7 +3315,8 @@ router.get("/salesorders/:id/email", EMAIL_INVOICE, async (req, res) => {
     const [vendor0, customer] = await Promise.all([mailVendorOf(db, order), mailCustomerOf(db, order)]);
     const vendor = vendorAsSender(vendor0, req);
     const m = vendorMail.view(vendor && vendor.emailSettings);
-    const to = String((customer && customer.email) || "").trim();
+    const toOptions = customerEmails(customer);
+    const to = toOptions.join(", ");
     return res.json({
       success: true,
       from: {
@@ -3310,6 +3329,8 @@ router.get("/salesorders/:id/email", EMAIL_INVOICE, async (req, res) => {
         reason: mailNotReadyReason(order, vendor),
       },
       to,
+      // every address on the customer's record: all picked to start with
+      toOptions,
       customerHasEmail: !!to,
       ...invoiceEmailDraft(order, vendor, customer),
       source: order.invoiceUrl ? "inflow" : "generated",
