@@ -437,14 +437,14 @@ async function inflowCandidates(d, up, info = {}) {
   const exact = (c) => new RegExp("^\\s*" + c.split("").map(escapeRegex).join("\\s*") + "\\s*$", "i");
   const orders = await d
     .collection(INFLOW_ORDERS)
-    .find({ $or: forms.map((c) => ({ invoiceNumber: exact(c) })), isCreditNote: { $ne: true } }, { projection: { invoiceNumber: 1, customNumber: 1, customerName: 1, invoiceDate: 1 } })
+    .find({ $or: forms.map((c) => ({ invoiceNumber: exact(c) })), isCreditNote: { $ne: true } }, { projection: { source: 1, totalAmount: 1, lineItems: 1, invoiceNumber: 1, customNumber: 1, customerName: 1, invoiceDate: 1 } })
     .sort({ invoiceDate: -1 })
     .limit(10)
     .toArray();
   if (!orders.length) return [];
   const [recs, office] = await Promise.all([
     d.collection(DISPATCH)
-      .find({ linkedOrderId: { $in: orders.map((o) => o._id) }, fromOrder: true }, { projection: { linkedOrderId: 1, closed: 1, lineItems: 1 } })
+      .find({ linkedOrderId: { $in: orders.map((o) => o._id) } }, { projection: { linkedOrderId: 1, closed: 1, lineItems: 1, fromOrder: 1 } })
       .toArray(),
     d.collection(PICKS)
       .find({ source: "inflow", orderId: { $in: orders.map((o) => codeKey(o.invoiceNumber)) }, status: { $ne: DISCARDED } }, { projection: { orderId: 1 } })
@@ -454,8 +454,16 @@ async function inflowCandidates(d, up, info = {}) {
   const viaOffice = new Set(office.map((p) => p.orderId));
   const out = [];
   for (const o of orders) {
-    const rec = recOf.get(String(o._id));
-    if (!rec || viaOffice.has(codeKey(o.invoiceNumber))) continue;
+    let rec = recOf.get(String(o._id));
+    if (viaOffice.has(codeKey(o.invoiceNumber))) continue;
+    // a record made separately and linked later is not picked through here
+    if (rec && !rec.fromOrder) continue;
+    // An order made in the dashboard with no dispatch record (none of its
+    // lines has a barcode, 2026-12-31): picked from the order itself.
+    if (!rec) {
+      if (o.source !== "upload" || Number(o.totalAmount) < 0) continue;
+      rec = { lineItems: o.lineItems || [] };
+    }
     if (rec.closed) {
       info.closed = (info.closed || []).concat(o.invoiceNumber);
       continue;
@@ -470,7 +478,7 @@ async function inflowCandidates(d, up, info = {}) {
       date: o.invoiceDate ? new Date(o.invoiceDate).toISOString().slice(0, 10) : "",
       status: "",
       lines: (rec.lineItems || []).filter((l) => l && !l.removed).length,
-      dispatch: true,
+      dispatch: !!rec._id,
     });
   }
   return out;
@@ -711,7 +719,8 @@ async function loadOrder(d, source, id) {
     return {
       order: { source, id: String(o._id), number: o.invoiceNumber, customer: o.customerName || "", date: o.invoiceDate ? new Date(o.invoiceDate).toISOString().slice(0, 10) : "", status: "" },
       lines: (o.lineItems || []).map((l, i) => ({
-        key: "i" + i,
+        // by the line's own id, so an edit of the order never moves a count
+        key: l && l.lineId ? "l" + l.lineId : "i" + i,
         sku: clean(l.imbSku || l.sku),
         barcode: clean(l.sku),
         name: clean(l.description),
@@ -1221,9 +1230,9 @@ async function syncPickOnce(d, recId) {
       for (const l of b.lines) held.set(l.lineIndex, (held.get(l.lineIndex) || 0) + qn(l.qty));
       for (const x of b.extras || []) heldX.set(extraKey(x), (heldX.get(extraKey(x)) || 0) + qn(x.qty));
     }
-    // what the pick says now: per order line what it sells (not more than
-    // ordered), and never past the line's quantity whatever Order Dispatch
-    // recorded meanwhile
+    // what the pick says now: per order line everything the warehouse
+    // submitted — more than ordered included, it left the shelf all the same
+    // (user 2026-12-31; before that a line stopped at its ordered quantity)
     const want = new Map();
     const wantX = new Map();
     for (const l of rec.lines || []) {
@@ -1241,9 +1250,7 @@ async function syncPickOnce(d, recId) {
       const idx = Number(m[1]);
       const li = items[idx];
       if (!li) continue;
-      const sold = Math.min(qn(l.picked), qn(l.ordered));
-      const room = Math.max(0, qn(li.quantity) - Math.max(0, qn(li.dispatchedQty) - (held.get(idx) || 0)));
-      want.set(idx, (want.get(idx) || 0) + Math.min(sold, room));
+      want.set(idx, (want.get(idx) || 0) + qn(l.picked));
     }
 
     const now = new Date();

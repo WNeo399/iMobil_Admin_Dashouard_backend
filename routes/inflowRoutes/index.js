@@ -375,13 +375,81 @@ const DERIVED = {
 // dispatched — or "closed" once someone closed it with quantity still
 // undispatched (user ask 2026-10-07); a fully dispatched record stays
 // "dispatched" either way.
-function dispatchStatusOf(rec, ordered, dispatched) {
-  const base = dispatched <= 0 ? "pending" : dispatched < ordered ? "partial" : "dispatched";
+// A line can hold MORE than ordered (a pick, 2026-12-31): for a whole record
+// "dispatched" therefore means every line has its quantity — a line that is
+// over never makes up for one that is short. byLines false = the figures are
+// one line's own.
+function dispatchStatusOf(rec, ordered, dispatched, byLines) {
+  let full = dispatched >= ordered;
+  if (full && byLines !== false && rec && Array.isArray(rec.lineItems)) {
+    full = !rec.lineItems.some((li) => li && !li.removed && num(li.quantity) > num(li.dispatchedQty));
+  }
+  const base = dispatched <= 0 ? "pending" : !full ? "partial" : "dispatched";
   return rec && rec.closed && base !== "dispatched" ? "closed" : base;
 }
 const CLOSED_MSG = "This dispatch is closed — reopen it to dispatch more";
 
 const RECORD_CHANGED_MSG = "This dispatch record changed meanwhile (a pick or an order edit) — reopen it and try again";
+
+// ── The pick path (user 2026-12-31) ─────────────────────────────────
+// "Only orders whose line items contain an item with a barcode need an
+// order dispatch record, as the warehouse might need it to fill in the SKU.
+// The other orders just dispatch using the picking system." So an order made
+// here with no barcode line has NO dispatch record: it is picked on the PDA
+// from its own lines, and what is dispatched is read from its pick records
+// (plus what was marked as dispatched by hand, kept on the order).
+const needsDispatchRecord = (lineItems) =>
+  (Array.isArray(lineItems) ? lineItems : []).some((li) => li && String(li.sku || "").trim());
+const isPickPathOrder = (o) => !!o && o.source === "upload" && !o.isCreditNote && num(o.totalAmount) >= 0;
+// a pick line's key for an order line — the same the PDA gives it
+const pickLineKey = (li, i) => (li && li.lineId ? "l" + li.lineId : "i" + i);
+// orderId → Map(line key → units picked), from the submitted picks
+async function pickCountsOf(db, orderIds) {
+  const out = new Map();
+  if (!orderIds.length) return out;
+  const picks = await db
+    .collection("imb_pick_records")
+    .find(
+      { source: "inflow", orderId: { $in: orderIds.map(String) }, status: { $nin: ["picking", "discarded"] } },
+      { projection: { orderId: 1, "lines.key": 1, "lines.picked": 1, "lines.extra": 1, "lines.sku": 1 } },
+    )
+    .toArray();
+  for (const p of picks) {
+    const m = out.get(p.orderId) || new Map();
+    for (const l of p.lines || []) {
+      if (!l) continue;
+      // an item picked that is not on the order: kept by its SKU, for a line
+      // of that SKU the order gets later ("Update order to dispatched")
+      const key = l.extra ? (String(l.sku || "").trim() ? "x:" + String(l.sku).trim().toUpperCase() : "") : String(l.key);
+      if (!key) continue;
+      m.set(key, (m.get(key) || 0) + num(l.picked));
+    }
+    out.set(p.orderId, m);
+  }
+  return out;
+}
+// line id → units marked as dispatched by hand
+function manualCountsOf(order) {
+  const m = new Map();
+  for (const d of (order && order.manualDispatches) || []) {
+    for (const l of (d && d.lines) || []) m.set(String(l.lineId), (m.get(String(l.lineId)) || 0) + num(l.qty));
+  }
+  return m;
+}
+// What is dispatched of a pick-path order, per line (index → units).
+function pickPathCounts(order, lineItems, picked) {
+  const manual = manualCountsOf(order);
+  const extras = new Map();
+  if (picked) for (const [k, v] of picked) if (k.startsWith("x:")) extras.set(k, v);
+  return (lineItems || []).map((li, i) => {
+    if (!li) return 0;
+    let n = (picked ? picked.get(pickLineKey(li, i)) || 0 : 0) + (li.lineId ? manual.get(String(li.lineId)) || 0 : 0);
+    // the first line of that SKU takes what was picked of it off the order
+    const xk = "x:" + String(li.imbSku || "").trim().toUpperCase();
+    if (xk !== "x:" && extras.get(xk)) { n += extras.get(xk); extras.delete(xk); }
+    return n;
+  });
+}
 
 async function attachDispatchState(db, orders) {
   const list = (orders || []).filter(Boolean);
@@ -412,6 +480,42 @@ async function attachDispatchState(db, orders) {
       dispatchFromOrder: !!r.fromOrder,
     });
   }
+  // the orders on the pick path: what their picks (and marks by hand) hold
+  const onPick = list.filter((o) => !byOrder.has(String(o._id)) && isPickPathOrder(o));
+  if (onPick.length) {
+    const picked = await pickCountsOf(db, onPick.map((o) => o._id));
+    // a list row comes without its lines
+    const bare = onPick.filter((o) => !Array.isArray(o.lineItems) || !("manualDispatches" in o));
+    const full = bare.length
+      ? await db
+          .collection(ORDERS)
+          .find({ _id: { $in: bare.map((o) => o._id) } }, { projection: { "lineItems.lineId": 1, "lineItems.quantity": 1, manualDispatches: 1 } })
+          .toArray()
+      : [];
+    const fullOf = new Map(full.map((f) => [String(f._id), f]));
+    for (const o of onPick) {
+      const src = fullOf.get(String(o._id)) || {};
+      const items = Array.isArray(o.lineItems) ? o.lineItems : src.lineItems || [];
+      const counts = pickPathCounts({ manualDispatches: o.manualDispatches || src.manualDispatches }, items, picked.get(String(o._id)));
+      const ordered = items.reduce((s, li) => s + num(li && li.quantity), 0);
+      const dispatched = counts.reduce((s, n) => s + n, 0);
+      const short = items.some((li, i) => li && num(li.quantity) > counts[i]);
+      byOrder.set(String(o._id), {
+        dispatchLinked: false,
+        dispatchVia: "pick",
+        dispatchOrderedQty: ordered,
+        dispatchDispatchedQty: dispatched,
+        dispatchStatus: dispatched <= 0 ? "pending" : short ? "partial" : "dispatched",
+      });
+      if (Array.isArray(o.lineItems)) {
+        o.lineItems.forEach((li, i) => {
+          if (!li) return;
+          li.dispatchedQty = counts[i];
+          li.dispatchStatus = dispatchStatusOf(null, num(li.quantity), counts[i], false);
+        });
+      }
+    }
+  }
   for (const o of list) {
     Object.assign(o, byOrder.get(String(o._id)) || { dispatchLinked: false });
 
@@ -431,7 +535,7 @@ async function attachDispatchState(db, orders) {
           const r = rec.lineItems[pairs.get(i)];
           const take = r ? num(r.dispatchedQty) : 0;
           li.dispatchedQty = take;
-          li.dispatchStatus = dispatchStatusOf(rec, num(li.quantity), take);
+          li.dispatchStatus = dispatchStatusOf(rec, num(li.quantity), take, false);
         });
         continue;
       }
@@ -450,7 +554,7 @@ async function attachDispatchState(db, orders) {
         pool.set(bc, avail - take);
         li.dispatchedQty = take;
         // A closed record's unfinished lines read "closed" too.
-        li.dispatchStatus = dispatchStatusOf(rec, want, take);
+        li.dispatchStatus = dispatchStatusOf(rec, want, take, false);
       }
     }
   }
@@ -586,6 +690,9 @@ async function orderDeleteCheck(db, order) {
     if ((rec.dispatchBatches || []).length) {
       return { block: "It has a recorded dispatch batch — an order with a dispatch can't be deleted", recs };
     }
+  }
+  if ((order.manualDispatches || []).length) {
+    return { block: "It was marked as dispatched — an order with a dispatch can't be deleted", recs };
   }
   // a pick from the PDA: one not submitted yet, or one that was submitted
   const open = await openPickOf(db, order._id);
@@ -1168,8 +1275,10 @@ router.post("/salesorders", CREATE, async (req, res) => {
     // Its dispatch record (2026-12-30): every dispatch comes from an order.
     // The order stands whatever happens here — Sales Orders still offers
     // "Create" in the Dispatch column when this did not work.
+    // Since 2026-12-31 only for an order with a barcode line — the others
+    // are picked on the PDA from the order itself.
     let dispatch = null;
-    if (totalAmount >= 0) {
+    if (totalAmount >= 0 && needsDispatchRecord(doc.lineItems)) {
       try {
         dispatch = await createDispatchForOrder(db, { ...doc, _id: r.insertedId }, doc.createdBy);
       } catch (e) {
@@ -1829,7 +1938,7 @@ router.put("/salesorders/:id/lines", CREATE, async (req, res) => {
     if (!sentStamp || isNaN(sentStamp) || sentStamp.toISOString() !== stamp) {
       return res.status(409).json({ success: false, message: CHANGED });
     }
-    if (rec) {
+    {
       const open = await openPickOf(db, _id);
       if (open) {
         return res.status(409).json({
@@ -1838,6 +1947,8 @@ router.put("/salesorders/:id/lines", CREATE, async (req, res) => {
         });
       }
     }
+    // no dispatch record: what its picks and marks by hand hold, per line
+    const pathCounts = rec ? null : pickPathCounts(order, order.lineItems || [], (await pickCountsOf(db, [_id])).get(String(_id)));
 
     const pairs = rec ? pairLines(order, rec) : new Map();
     const cur = (order.lineItems || []).map((li, i) => ({
@@ -1845,7 +1956,7 @@ router.put("/salesorders/:id/lines", CREATE, async (req, res) => {
       i,
       key: (li && li.lineId) || "i" + i,
       lineId: (li && li.lineId) || newLineId(),
-      dispatched: rec && pairs.has(i) ? num(rec.lineItems[pairs.get(i)].dispatchedQty) : 0,
+      dispatched: rec ? (pairs.has(i) ? num(rec.lineItems[pairs.get(i)].dispatchedQty) : 0) : pathCounts[i] || 0,
     }));
     const byKey = new Map(cur.map((c) => [c.key, c]));
     const label = (l) => l.description || l.imbSku || l.sku || "a line";
@@ -1887,7 +1998,9 @@ router.put("/salesorders/:id/lines", CREATE, async (req, res) => {
       if (!c || seen.has(key)) return res.status(409).json({ success: false, message: CHANGED });
       seen.add(key);
       const old = c.li;
-      if (quantity < c.dispatched) {
+      // not under what is dispatched — unless the line already is (picked
+      // over its quantity) and the quantity is not being lowered
+      if (quantity < c.dispatched && quantity < num(old.quantity)) {
         return res.status(400).json({
           success: false,
           message: `"${label(fields)}": ${c.dispatched} already dispatched — the quantity can't be less`,
@@ -1996,7 +2109,17 @@ router.put("/salesorders/:id/lines", CREATE, async (req, res) => {
       update,
     );
     if (!r.matchedCount) return res.status(409).json({ success: false, message: CHANGED });
-    const dispatch = rec ? await syncDispatchLines(db, _id, by) : null;
+    let dispatch = rec ? await syncDispatchLines(db, _id, by) : null;
+    // a barcode line came onto an order that had none and nothing is out
+    // yet: from now on it has its dispatch record
+    if (!rec && needsDispatchRecord(next) && !pathCounts.some((n) => n > 0)) {
+      try {
+        const made = await createDispatchForOrder(db, { ...order, lineItems: next }, by);
+        dispatch = made && made.id && !made.error ? { changed: true, created: true } : dispatch;
+      } catch (e) {
+        console.error("InFlow order dispatch record error:", e);
+      }
+    }
     return res.json({
       success: true,
       changed: true,
@@ -4055,7 +4178,7 @@ router.post("/dispatch/:id/close", VIEW_ORDERS, async (req, res) => {
     const items = Array.isArray(rec.lineItems) ? rec.lineItems : [];
     const ordered = items.reduce((s, li) => s + num(li && li.quantity), 0);
     const dispatched = items.reduce((s, li) => s + num(li && li.dispatchedQty), 0);
-    if (ordered > 0 && dispatched >= ordered) {
+    if (ordered > 0 && !items.some((li) => li && !li.removed && num(li.quantity) > num(li.dispatchedQty))) {
       return res.status(400).json({ success: false, message: "Everything is dispatched already — nothing to close" });
     }
     const closed = {
@@ -4380,7 +4503,7 @@ router.post("/salesorders/:id/mark-dispatched", CREATE, async (req, res) => {
     if (!ObjectId.isValid(req.params.id)) return res.status(400).json({ success: false, message: "Bad id" });
     const db = await connectToDatabase();
     const _id = new ObjectId(req.params.id);
-    const order = await db.collection(ORDERS).findOne({ _id }, { projection: { invoiceNumber: 1, isCreditNote: 1, totalAmount: 1 } });
+    const order = await db.collection(ORDERS).findOne({ _id }, { projection: { invoiceNumber: 1, isCreditNote: 1, totalAmount: 1, source: 1, lineItems: 1, manualDispatches: 1, updatedAt: 1 } });
     if (!order) return res.status(404).json({ success: false, message: "Order not found" });
     if (order.isCreditNote || num(order.totalAmount) < 0) {
       return res.status(400).json({ success: false, message: "A credit note has nothing to dispatch" });
@@ -4388,6 +4511,44 @@ router.post("/salesorders/:id/mark-dispatched", CREATE, async (req, res) => {
     const rec = await db
       .collection(DISPATCH_UPLOADS)
       .findOne({ linkedOrderId: _id }, { projection: { lineItems: 1, dispatchBatches: 1, closed: 1, updatedAt: 1 } });
+    // An order on the pick path (no dispatch record, 2026-12-31): what is
+    // left is kept on the order itself, beside its picks.
+    if (!rec && isPickPathOrder(order)) {
+      const openPick = await openPickOf(db, _id);
+      if (openPick) {
+        return res.status(409).json({
+          success: false,
+          message: `${openPick.picker || "Someone"} has an unfinished pick of this order on the PDA — it must be submitted or discarded first`,
+        });
+      }
+      const counts = pickPathCounts(order, order.lineItems || [], (await pickCountsOf(db, [_id])).get(String(_id)));
+      const left = [];
+      let patched = false;
+      const items = (order.lineItems || []).map((li, i) => {
+        if (!li) return li;
+        // an older line without its id gets one, so the mark can name it
+        const line = li.lineId ? li : ((patched = true), { ...li, lineId: newLineId() });
+        const q = num(li.quantity) - counts[i];
+        if (q > 0) left.push({ lineId: line.lineId, imbSku: li.imbSku || "", sku: li.sku || "", description: li.description || "", qty: q });
+        return line;
+      });
+      if (!left.length) return res.status(400).json({ success: false, message: "Everything on this order is already dispatched" });
+      const entry = {
+        n: (order.manualDispatches || []).length + 1,
+        at: new Date(),
+        by: (req.user && (req.user.username || req.user.email)) || null,
+        units: left.reduce((s, l) => s + l.qty, 0),
+        lines: left,
+        note: NO_STOCK_NOTE,
+      };
+      // updatedAt stays: the order's lines and money are as they were
+      const w = await db.collection(ORDERS).updateOne(
+        { _id, updatedAt: order.updatedAt == null ? null : order.updatedAt, [`manualDispatches.${entry.n - 1}`]: { $exists: false } },
+        { $push: { manualDispatches: entry }, ...(patched ? { $set: { lineItems: items } } : {}) },
+      );
+      if (!w.matchedCount) return res.status(409).json({ success: false, message: "The order changed meanwhile — reopen it and try again" });
+      return res.json({ success: true, dispatchId: null, units: entry.units, lines: left.length, onOrder: true });
+    }
     if (!rec) {
       return res.status(400).json({ success: false, message: "This order has no dispatch record yet — create it on the Dispatch tab first" });
     }
@@ -4783,6 +4944,51 @@ router.get("/salesorders/:id/dispatch", VIEW_ORDERS, async (req, res) => {
 // its shelf location from the stock register, in shelf order. No prices.
 // The sheet's barcode is the order number: scanned on the Picking page
 // (InFlow) it opens this order there.
+// ── GET /inflow/salesorders/:id/picks ───────────────────────────────
+// The PDA pick records of one order and what was marked as dispatched by
+// hand — the order window's Dispatch tab for an order without a dispatch
+// record (2026-12-31).
+router.get("/salesorders/:id/picks", VIEW_ORDERS, async (req, res) => {
+  try {
+    if (!ObjectId.isValid(req.params.id)) return res.status(400).json({ success: false, message: "Bad id" });
+    const db = await connectToDatabase();
+    const _id = new ObjectId(req.params.id);
+    const order = await db.collection(ORDERS).findOne({ _id }, { projection: { invoiceNumber: 1, manualDispatches: 1 } });
+    if (!order) return res.status(404).json({ success: false, message: "Order not found" });
+    const recs = await db
+      .collection("imb_pick_records")
+      .find({ source: "inflow", orderId: String(_id), status: { $ne: "discarded" } })
+      .sort({ startedAt: 1 })
+      .toArray();
+    const picks = recs.map((p) => {
+      const z = p.zohoAdjustment || null;
+      return {
+        _id: p._id,
+        status: p.status,
+        picker: p.picker || "",
+        startedAt: p.startedAt || null,
+        submittedAt: p.submittedAt || null,
+        durationSec: p.durationSec || 0,
+        submits: Array.isArray(p.submits) ? p.submits.length : p.submittedAt ? 1 : 0,
+        totals: p.totals || {},
+        lines: (p.lines || []).map((l) => ({
+          sku: l.sku || "", name: l.name || "", location: l.location || "", extra: !!l.extra,
+          ordered: l.extra ? null : num(l.ordered), picked: num(l.picked), short: num(l.short), over: num(l.over), reason: l.reason || "",
+        })),
+        zoho: z
+          ? { status: z.status || "", id: z.id || "", error: z.error || "", message: z.message || "", at: z.at || null,
+              deducted: (z.lines || []).reduce((s, l) => s + num(l.qty), 0),
+              skipped: (z.skipped || []).map((s) => ({ sku: s.sku || "", name: s.name || "", qty: num(s.qty), why: s.why || "" })) }
+          : null,
+      };
+    });
+    return res.json({ success: true, picks, manual: order.manualDispatches || [] });
+  } catch (e) {
+    console.error("InFlow order picks error:", e);
+    return res.status(500).json({ success: false, message: "Failed to load the picks" });
+  }
+});
+
 router.get("/salesorders/:id/pick-sheet", VIEW_ORDERS, async (req, res) => {
   try {
     if (!ObjectId.isValid(req.params.id)) {
@@ -4792,9 +4998,14 @@ router.get("/salesorders/:id/pick-sheet", VIEW_ORDERS, async (req, res) => {
     const _id = new ObjectId(req.params.id);
     const order = await db
       .collection(ORDERS)
-      .findOne({ _id }, { projection: { invoiceNumber: 1, customNumber: 1, customerName: 1, invoiceDate: 1, invoiceDateRaw: 1 } });
+      .findOne({ _id }, { projection: { invoiceNumber: 1, customNumber: 1, customerName: 1, invoiceDate: 1, invoiceDateRaw: 1, source: 1, isCreditNote: 1, totalAmount: 1, lineItems: 1, manualDispatches: 1 } });
     if (!order) return res.status(404).json({ success: false, message: "Order not found" });
-    const rec = await db.collection(DISPATCH_UPLOADS).findOne({ linkedOrderId: _id });
+    let rec = await db.collection(DISPATCH_UPLOADS).findOne({ linkedOrderId: _id });
+    if (!rec && isPickPathOrder(order)) {
+      // the pick path: the order's own lines, less what is already out
+      const counts = pickPathCounts(order, order.lineItems || [], (await pickCountsOf(db, [_id])).get(String(_id)));
+      rec = { _id: "", fromOrder: true, lineItems: (order.lineItems || []).map((li, i) => (li ? { ...li, dispatchedQty: counts[i] } : li)) };
+    }
     if (!rec) {
       return res.status(400).json({ success: false, message: "This order has no dispatch record yet — create it on the order's Dispatch tab first" });
     }
@@ -4839,7 +5050,7 @@ router.get("/salesorders/:id/pick-sheet", VIEW_ORDERS, async (req, res) => {
         customerName: order.customerName || rec.customerName || "",
         orderDate: order.invoiceDate || null,
         orderDateRaw: order.invoiceDateRaw || "",
-        dispatchId: String(rec._id),
+        dispatchId: rec._id ? String(rec._id) : "",
         // only a record made from its order is picked on the PDA into batches
         fromOrder: rec.fromOrder === true,
         closed: !!rec.closed,
