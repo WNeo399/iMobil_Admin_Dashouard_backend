@@ -3885,6 +3885,11 @@ router.get("/dispatch", VIEW_ORDERS, async (req, res) => {
     const pageSize = Math.min(Math.max(parseInt(req.query.pageSize, 10) || 25, 1), 200);
 
     const match = {};
+    // one sales order's record: the order window's Dispatch tab (2026-12-31)
+    if (req.query.orderId != null && req.query.orderId !== "") {
+      if (!ObjectId.isValid(String(req.query.orderId))) return res.status(400).json({ success: false, message: "Bad id" });
+      match.linkedOrderId = new ObjectId(String(req.query.orderId));
+    }
     const search = String(req.query.search || "").trim();
     if (search) {
       const rx = new RegExp(escapeRegex(search), "i");
@@ -4360,6 +4365,70 @@ router.post("/dispatch/:id/batch", VIEW_ORDERS, async (req, res) => {
   } catch (e) {
     console.error("InFlow dispatch batch error:", e);
     return res.status(500).json({ success: false, message: "Failed to record dispatch batch" });
+  }
+});
+
+// ── POST /inflow/salesorders/:id/mark-dispatched ────────────────────
+// Mark the whole order as dispatched by hand (user 2026-12-31): everything
+// still left on its dispatch record goes out as ONE batch, and NO stock
+// leaves Zoho. For orders the warehouse has nothing to pick for — repair
+// services — and for any other order when needed. The batch is marked
+// `manual`; it can be edited or removed in Order Dispatch like a scanned one.
+const NO_STOCK_NOTE = "Marked as dispatched by hand — no stock deducted";
+router.post("/salesorders/:id/mark-dispatched", CREATE, async (req, res) => {
+  try {
+    if (!ObjectId.isValid(req.params.id)) return res.status(400).json({ success: false, message: "Bad id" });
+    const db = await connectToDatabase();
+    const _id = new ObjectId(req.params.id);
+    const order = await db.collection(ORDERS).findOne({ _id }, { projection: { invoiceNumber: 1, isCreditNote: 1, totalAmount: 1 } });
+    if (!order) return res.status(404).json({ success: false, message: "Order not found" });
+    if (order.isCreditNote || num(order.totalAmount) < 0) {
+      return res.status(400).json({ success: false, message: "A credit note has nothing to dispatch" });
+    }
+    const rec = await db
+      .collection(DISPATCH_UPLOADS)
+      .findOne({ linkedOrderId: _id }, { projection: { lineItems: 1, dispatchBatches: 1, closed: 1, updatedAt: 1 } });
+    if (!rec) {
+      return res.status(400).json({ success: false, message: "This order has no dispatch record yet — create it on the Dispatch tab first" });
+    }
+    if (rec.closed) return res.status(400).json({ success: false, message: CLOSED_MSG });
+    const open = await openPickOf(db, _id);
+    if (open) {
+      return res.status(409).json({
+        success: false,
+        message: `${open.picker || "Someone"} has an unfinished pick of this order on the PDA — it must be submitted or discarded first`,
+      });
+    }
+    const now = new Date();
+    const set = { updatedAt: now };
+    const lines = [];
+    (Array.isArray(rec.lineItems) ? rec.lineItems : []).forEach((li, idx) => {
+      if (!li || li.removed) return;
+      const left = num(li.quantity) - num(li.dispatchedQty);
+      if (!(left > 0)) return;
+      set[`lineItems.${idx}.dispatchedQty`] = num(li.quantity);
+      set[`lineItems.${idx}.dispatchedAt`] = now;
+      lines.push({ lineIndex: idx, imbSku: li.imbSku || "", sku: li.sku || "", description: li.description || "", qty: left });
+    });
+    if (!lines.length) return res.status(400).json({ success: false, message: "Everything on this order is already dispatched" });
+    const batch = {
+      batchNo: (Array.isArray(rec.dispatchBatches) ? rec.dispatchBatches.reduce((m, b) => Math.max(m, Number(b && b.batchNo) || 0), 0) : 0) + 1,
+      at: now,
+      by: actorOf(req),
+      tracking: "",
+      units: lines.reduce((s, l) => s + l.qty, 0),
+      lines,
+      manual: true,
+      inventoryAdjustmentNote: NO_STOCK_NOTE,
+    };
+    const saved = await db
+      .collection(DISPATCH_UPLOADS)
+      .updateOne({ _id: rec._id, updatedAt: rec.updatedAt == null ? null : rec.updatedAt }, { $set: set, $push: { dispatchBatches: batch } });
+    if (!saved.matchedCount) return res.status(409).json({ success: false, message: RECORD_CHANGED_MSG });
+    return res.json({ success: true, dispatchId: rec._id, batchNo: batch.batchNo, units: batch.units, lines: lines.length });
+  } catch (e) {
+    console.error("InFlow mark dispatched error:", e);
+    return res.status(500).json({ success: false, message: "Failed to mark the order as dispatched" });
   }
 });
 
