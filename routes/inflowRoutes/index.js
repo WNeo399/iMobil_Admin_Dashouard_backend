@@ -210,14 +210,40 @@ const discountOf = (o) => {
 };
 const lineTotal = (quantity, unitPrice, discount) =>
   round2(((Number(quantity) || 0) * (Number(unitPrice) || 0) * (100 - (discount || 0))) / 100);
-// every line takes the order's rate
+// The discount is per line (user 2026-12-31): a line the page sent with its
+// own rate (`_disc`, read by sentLineDiscount) keeps it; any other line
+// takes `discount`. The order's `discountPercent` is the one rate all its
+// lines share — nothing when they differ (commonDiscount).
 function applyDiscount(lines, discount) {
   for (const li of lines) {
-    li.subTotal = lineTotal(li.quantity, li.unitPrice, discount);
-    if (discount) li.discount = discount;
+    const d = li._disc === undefined ? discount || 0 : li._disc;
+    delete li._disc;
+    li.subTotal = lineTotal(li.quantity, li.unitPrice, d);
+    if (d) li.discount = d;
     else delete li.discount;
   }
   return lines;
+}
+const lineDiscount = (li) => {
+  const d = readDiscount(li && li.discount);
+  return d == null ? 0 : d;
+};
+function commonDiscount(lines) {
+  const live = (lines || []).filter(Boolean);
+  if (!live.length) return 0;
+  const d = lineDiscount(live[0]);
+  return live.every((l) => lineDiscount(l) === d) ? d : 0;
+}
+// a sent line's own rate: undefined = not sent, null = not a usable rate
+const sentLineDiscount = (li) => (li && "discount" in li ? readDiscount(li.discount) : undefined);
+// lines the page sent with their rates, and the rate for the rest: counted
+// only when some line really gets a discount (a file's own sub totals stay
+// otherwise). Returns the rate the lines share.
+function settleDiscount(lines, discount) {
+  const some = lines.some((l) => (l._disc === undefined ? discount || 0 : l._disc) > 0);
+  if (some) applyDiscount(lines, discount);
+  else for (const l of lines) delete l._disc;
+  return commonDiscount(lines);
 }
 const STOCK_ITEMS = "imb_stock_items";
 // Price Monitoring's "price still to be set" value.
@@ -1056,6 +1082,9 @@ router.post("/salesorders", CREATE, async (req, res) => {
         subTotal: round2(li.subTotal == null || li.subTotal === "" ? quantity * unitPrice : li.subTotal),
       };
       if (imbSku) line.imbSku = imbSku;
+      const ownRate = sentLineDiscount(li);
+      if (ownRate === null) return res.status(400).json({ success: false, message: DISCOUNT_BAD });
+      if (ownRate !== undefined) line._disc = ownRate;
       // The supplier's own item number, when the file carries one — kept
       // for reference; nothing downstream keys on it.
       const itemNo = String(li.itemNo == null ? "" : li.itemNo).trim();
@@ -1078,10 +1107,11 @@ router.post("/salesorders", CREATE, async (req, res) => {
     if (sentDiscount === undefined) {
       discountPercent = discountOf(await db.collection(CUSTOMERS).findOne({ _id: customerId }, { projection: { discountPercent: 1 } }));
     }
-    if (discountPercent) applyDiscount(lineItems, discountPercent);
+    discountPercent = settleDiscount(lineItems, discountPercent);
+    const anyDiscount = lineItems.some((li) => li.discount);
     const subtotal = round2(lineItems.reduce((s, li) => s + li.subTotal, 0));
     // with a discount the GST is worked out here, on the discounted lines
-    const tax = discountPercent ? (num(p.tax) ? round2((subtotal + shippingCost) * 0.1) : 0) : round2(p.tax);
+    const tax = anyDiscount ? (num(p.tax) ? round2((subtotal + shippingCost) * 0.1) : 0) : round2(p.tax);
     const totalAmount = round2(subtotal + shippingCost + tax);
     const dateRaw = p.invoiceDate != null && String(p.invoiceDate).trim() ? String(p.invoiceDate).trim() : null;
     let paymentTermDays = sentTerms || 0;
@@ -1586,7 +1616,7 @@ router.put("/salesorders/:id/discount", requireAnyPermission("inflow:order:creat
     }
     const was = discountOf(order);
     const out = (o, changed) => ({ success: true, changed, discountPercent: discountOf(o), previous: was, subtotal: round2(o.subtotal), tax: round2(o.tax), totalAmount: round2(o.totalAmount) });
-    if (d === was) return res.json(out(order, false));
+    if ((order.lineItems || []).every((li) => lineDiscount(li) === d)) return res.json(out(order, false));
 
     const lines = applyDiscount((order.lineItems || []).map((li) => ({ ...li })), d);
     const subtotal = round2(lines.reduce((s, li) => s + num(li.subTotal), 0));
@@ -1698,7 +1728,7 @@ router.put("/salesorders/:id/prices", CREATE, async (req, res) => {
       const to = round2(price);
       const from = round2(li.unitPrice);
       if (to === from) continue;
-      const subTo = lineTotal(num(li.quantity), to, discountOf(order));
+      const subTo = lineTotal(num(li.quantity), to, order.source === "upload" ? lineDiscount(li) : 0);
       delta += subTo - round2(li.subTotal);
       edited.push({ index, sku: li.sku || "", description: li.description || "", quantity: num(li.quantity), from, to, subTotalFrom: round2(li.subTotal), subTotalTo: subTo });
       li.unitPrice = to;
@@ -1841,9 +1871,13 @@ router.put("/salesorders/:id/lines", CREATE, async (req, res) => {
       }
       const price = round2(unitPrice);
       const fields = { sku, description, quantity, unitPrice: price, subTotal: round2(quantity * price) };
+      // its own discount rate; not sent = the rate sent for the order, else what it had
+      const ownRate = sentLineDiscount(b);
+      if (ownRate === null) return res.status(400).json({ success: false, message: `Line ${n + 1}: ${DISCOUNT_BAD.toLowerCase()}` });
+      const rateOr = (kept) => (ownRate !== undefined ? ownRate : sentDiscount !== undefined ? sentDiscount : kept);
       const key = b.key == null ? "" : String(b.key);
       if (!key) {
-        const line = { lineId: newLineId(), ...fields };
+        const line = { lineId: newLineId(), ...fields, _disc: rateOr(discountOf(order)) };
         if (imbSku) line.imbSku = imbSku;
         next.push(line);
         added.push(line);
@@ -1865,10 +1899,11 @@ router.put("/salesorders/:id/lines", CREATE, async (req, res) => {
           message: `"${label(old)}" is already dispatched in part — its barcode and SKU can't change`,
         });
       }
-      const line = { ...old, ...fields, lineId: c.lineId };
+      const line = { ...old, ...fields, lineId: c.lineId, _disc: rateOr(lineDiscount(old)) };
       if (imbSku) line.imbSku = imbSku;
       else delete line.imbSku;
       const ch = {};
+      if (line._disc !== lineDiscount(old)) ch.discount = { from: lineDiscount(old), to: line._disc };
       if (num(old.quantity) !== quantity) ch.quantity = { from: num(old.quantity), to: quantity };
       if (round2(old.unitPrice) !== price) ch.unitPrice = { from: round2(old.unitPrice), to: price };
       if (String(old.sku || "") !== sku) ch.barcode = { from: String(old.sku || ""), to: sku };
@@ -1899,8 +1934,8 @@ router.put("/salesorders/:id/lines", CREATE, async (req, res) => {
     await stampMappedSkus(db, added);
 
     const discWas = discountOf(order);
-    const discountPercent = sentDiscount === undefined ? discWas : sentDiscount;
-    applyDiscount(next, discountPercent);
+    applyDiscount(next, 0);
+    const discountPercent = commonDiscount(next);
     const subtotal = round2(next.reduce((s, li) => s + num(li.subTotal), 0));
     const shipWas = shippingOf(order);
     const shippingCost = sentShipping === undefined ? shipWas : sentShipping;
@@ -5874,7 +5909,7 @@ router.post("/creditnotes", PAY, async (req, res) => {
       if (!li) continue;
       const sku = String(li.sku == null ? "" : li.sku).trim();
       const imbSku = String(li.imbSku == null ? "" : li.imbSku).trim();
-      const description = String(li.description == null ? "" : li.description).replace(/\s+/g, " ").trim();
+      const description = String(li.description == null ? "" : li.description).trim();
       const qtyRaw = String(li.quantity == null ? "" : li.quantity).trim();
       const priceRaw = String(li.unitPrice == null ? "" : li.unitPrice).trim();
       if (!sku && !imbSku && !description && !qtyRaw && !priceRaw) continue; // an empty row
@@ -5900,6 +5935,9 @@ router.post("/creditnotes", PAY, async (req, res) => {
         subTotal: round2(-(quantity * unitPrice)),
       };
       if (imbSku) line.imbSku = imbSku;
+      const ownRate = sentLineDiscount(li);
+      if (ownRate === null) return res.status(400).json({ success: false, message: `Line ${lineNo}: ${DISCOUNT_BAD.toLowerCase()}` });
+      if (ownRate !== undefined) line._disc = ownRate;
       lineItems.push(line);
     }
     if (!lineItems.length) return res.status(400).json({ success: false, message: "Add at least one line" });
@@ -5922,7 +5960,7 @@ router.post("/creditnotes", PAY, async (req, res) => {
     if (sentDiscount === undefined) {
       discountPercent = discountOf(await db.collection(CUSTOMERS).findOne({ _id: customerId }, { projection: { discountPercent: 1 } }));
     }
-    if (discountPercent) applyDiscount(lineItems, discountPercent);
+    discountPercent = settleDiscount(lineItems, discountPercent);
     const subtotal = round2(lineItems.reduce((s, li) => s + li.subTotal, 0));
     const tax = p.includeTax === false ? 0 : round2(subtotal * GST_RATE);
     const totalAmount = round2(subtotal + tax);
