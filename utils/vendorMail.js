@@ -61,7 +61,7 @@ function decryptSecret(enc) {
   } catch (e) {
     throw coded(
       "BAD_SECRET",
-      "The saved email password can't be read on this server — enter it again on InFlow → Vendor → Email settings.",
+      "The saved email password can't be read on this server — enter it again on InFlow → Company → Email settings.",
     );
   }
 }

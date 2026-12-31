@@ -8,6 +8,8 @@
 //   GET  /inflow/salesorders/:id/email  the Email Invoice dialog's starting point
 //   POST /inflow/salesorders/:id/email  email the invoice from its vendor's account
 //   PUT / DELETE /inflow/vendors/:id/email, POST …/email/test   a vendor's email settings
+//                                       (?user=<username> = that user's own mailbox for the vendor)
+//   GET  /inflow/mail-users             the staff who can email invoices
 //   POST /inflow/salesorders/:id/payment   record a payment  (inflow:order:payment)
 //   GET  /inflow/customers              per-customer aggregates
 //   POST /inflow/customers              add a customer       (inflow:order:create)
@@ -25,7 +27,7 @@ const { ObjectId } = require("mongodb");
 const crypto = require("crypto");
 const { connectToDatabase } = require("../../utils/mongodb");
 const { requirePermission, requireAnyPermission } = require("../../middleware/auth");
-const { hasPermission } = require("../../constants/roles");
+const { hasPermission, getPermissionsForRoles, rolesOfUser } = require("../../constants/roles");
 const { hashPassword } = require("../../utils/authToken");
 const {
   getViewData,
@@ -187,6 +189,36 @@ function termDaysOf(v) {
   return PAYMENT_TERM_DAYS.includes(x) ? x : null;
 }
 const TERMS_BAD = "Payment terms are 10, 15, 30 or 60 days";
+
+// Discount (user 2026-12-31): each customer can have a discount rate, a
+// percentage. A new order or credit note takes it (`discountPercent` on the
+// order) and it can be changed on that one order. Every line carries the
+// rate (`discount`, printed in the PDF's DISCOUNT column) and its subTotal
+// is qty × price less the discount — so `subtotal`, GST and the total are
+// already after discount everywhere. Shipping is not discounted.
+const DISCOUNT_BAD = "The discount is a percentage from 0 to 100";
+// what a form sent → 0…100 (two decimals); null when it is no usable rate
+function readDiscount(v) {
+  if (v == null || v === "") return 0;
+  const x = typeof v === "number" ? v : Number(String(v).replace(/%/g, "").trim());
+  if (!Number.isFinite(x) || x < 0 || x > 100) return null;
+  return Math.round(x * 100) / 100;
+}
+const discountOf = (o) => {
+  const d = readDiscount(o && o.discountPercent);
+  return d == null ? 0 : d;
+};
+const lineTotal = (quantity, unitPrice, discount) =>
+  round2(((Number(quantity) || 0) * (Number(unitPrice) || 0) * (100 - (discount || 0))) / 100);
+// every line takes the order's rate
+function applyDiscount(lines, discount) {
+  for (const li of lines) {
+    li.subTotal = lineTotal(li.quantity, li.unitPrice, discount);
+    if (discount) li.discount = discount;
+    else delete li.discount;
+  }
+  return lines;
+}
 const STOCK_ITEMS = "imb_stock_items";
 // Price Monitoring's "price still to be set" value.
 const PLACEHOLDER_RATE = 9999.99;
@@ -206,6 +238,8 @@ function customerView(doc) {
     priceListLabel: pl ? CUSTOMER_PRICE_LISTS[pl].label : "",
     // days to pay; null = none set
     paymentTermDays: PAYMENT_TERM_DAYS.includes(d.paymentTermDays) ? d.paymentTermDays : null,
+    // the customer's discount rate, a percentage; 0 = none
+    discountPercent: discountOf(d),
     // the vendor New Order starts with for this customer ("" = the default vendor)
     defaultVendor: d.defaultVendor || "",
   };
@@ -236,6 +270,12 @@ function customerFieldsOf(body) {
     if (v == null) return { error: TERMS_BAD };
     if (v) set.paymentTermDays = v;
     else unset.paymentTermDays = "";
+  }
+  if ("discountPercent" in b) {
+    const v = readDiscount(b.discountPercent);
+    if (v == null) return { error: DISCOUNT_BAD };
+    if (v) set.discountPercent = v;
+    else unset.discountPercent = "";
   }
   // Default vendor (2026-12-29): the callers check it is a vendor we know.
   if ("defaultVendor" in b) {
@@ -980,7 +1020,7 @@ router.post("/salesorders", CREATE, async (req, res) => {
     const customerName = String(p.customerName || "").trim();
     const vendorName = canonicalVendor(p.vendor);
     if (!vendorName) {
-      return res.status(400).json({ success: false, message: "Supplier is required" });
+      return res.status(400).json({ success: false, message: "Company is required" });
     }
     if (!customerName) {
       return res.status(400).json({ success: false, message: "Customer is required" });
@@ -991,6 +1031,9 @@ router.post("/salesorders", CREATE, async (req, res) => {
     // payment terms: what the page sent ("" = none); not sent = the customer's
     const sentTerms = "paymentTermDays" in p ? termDaysOf(p.paymentTermDays) : undefined;
     if (sentTerms === null) return res.status(400).json({ success: false, message: TERMS_BAD });
+    // discount: what the page sent ("" = none); not sent = the customer's
+    const sentDiscount = "discountPercent" in p ? readDiscount(p.discountPercent) : undefined;
+    if (sentDiscount === null) return res.status(400).json({ success: false, message: DISCOUNT_BAD });
 
     const lineItems = [];
     for (const li of Array.isArray(p.lineItems) ? p.lineItems : []) {
@@ -1031,8 +1074,14 @@ router.post("/salesorders", CREATE, async (req, res) => {
 
     const mapped = await stampMappedSkus(db, lineItems);
 
+    let discountPercent = sentDiscount || 0;
+    if (sentDiscount === undefined) {
+      discountPercent = discountOf(await db.collection(CUSTOMERS).findOne({ _id: customerId }, { projection: { discountPercent: 1 } }));
+    }
+    if (discountPercent) applyDiscount(lineItems, discountPercent);
     const subtotal = round2(lineItems.reduce((s, li) => s + li.subTotal, 0));
-    const tax = round2(p.tax);
+    // with a discount the GST is worked out here, on the discounted lines
+    const tax = discountPercent ? (num(p.tax) ? round2((subtotal + shippingCost) * 0.1) : 0) : round2(p.tax);
     const totalAmount = round2(subtotal + shippingCost + tax);
     const dateRaw = p.invoiceDate != null && String(p.invoiceDate).trim() ? String(p.invoiceDate).trim() : null;
     let paymentTermDays = sentTerms || 0;
@@ -1054,6 +1103,7 @@ router.post("/salesorders", CREATE, async (req, res) => {
       invoiceDateRaw: dateRaw,
       invoiceUrl: null,
       subtotal,
+      ...(discountPercent ? { discountPercent } : {}),
       ...(shippingCost ? { shippingCost } : {}),
       tax,
       totalAmount,
@@ -1108,7 +1158,9 @@ router.post("/salesorders", CREATE, async (req, res) => {
       lines: lineItems.length,
       mapped,
       subtotal,
+      discountPercent,
       shippingCost,
+      tax,
       totalAmount,
       paymentTermDays: paymentTermDays || null,
       dispatchId: (dispatch && !dispatch.error && dispatch.id) || null,
@@ -1498,6 +1550,94 @@ router.put("/salesorders/:id/payment-terms", CREATE, async (req, res) => {
 });
 router.put("/creditnotes/:id/remark", PAY, saveRemark(true));
 
+// ── PUT /inflow/salesorders/:id/discount ────────────────────────────
+// Change one order's or one credit note's discount rate. Body
+// { discountPercent: 0…100 | "" (none) }. Every line is re-counted at the new
+// rate, then the GST (when the order has GST) and the total. An order: while
+// it has no payment (order-create permission). A credit note: while none of
+// it is used or refunded (payment permission). Dashboard-made ones only —
+// an office InFlow order keeps the figures InFlow gave it.
+router.put("/salesorders/:id/discount", requireAnyPermission("inflow:order:create", "inflow:order:payment"), async (req, res) => {
+  try {
+    if (!ObjectId.isValid(req.params.id)) return res.status(400).json({ success: false, message: "Bad id" });
+    const d = readDiscount((req.body || {}).discountPercent);
+    if (d == null) return res.status(400).json({ success: false, message: DISCOUNT_BAD });
+    const db = await connectToDatabase();
+    const col = db.collection(ORDERS);
+    const _id = new ObjectId(req.params.id);
+    const order = await col.findOne({ _id });
+    if (!order) return res.status(404).json({ success: false, message: "Not found" });
+    const credit = num(order.totalAmount) < 0 || order.isCreditNote === true;
+    const perms = (req.user && req.user.permissions) || [];
+    if (!hasPermission(perms, credit ? "inflow:order:payment" : "inflow:order:create")) {
+      return res.status(403).json({ success: false, message: "Forbidden" });
+    }
+    if (order.source !== "upload") {
+      return res.status(400).json({ success: false, message: "Only an order made in the dashboard can take a discount here" });
+    }
+    const used = num(order.paidAmount) !== 0 || (order.payments || []).length || (order.creditApplications || []).length;
+    if (used) {
+      return res.status(400).json({
+        success: false,
+        message: credit
+          ? "This credit note is already used — its discount can't change"
+          : "Only an unpaid order's discount can be changed — this one has a payment",
+      });
+    }
+    const was = discountOf(order);
+    const out = (o, changed) => ({ success: true, changed, discountPercent: discountOf(o), previous: was, subtotal: round2(o.subtotal), tax: round2(o.tax), totalAmount: round2(o.totalAmount) });
+    if (d === was) return res.json(out(order, false));
+
+    const lines = applyDiscount((order.lineItems || []).map((li) => ({ ...li })), d);
+    const subtotal = round2(lines.reduce((s, li) => s + num(li.subTotal), 0));
+    const shippingCost = shippingOf(order);
+    const hadTax = num(order.tax) !== 0 || !(num(order.subtotal) + shippingCost);
+    const tax = hadTax ? round2((subtotal + shippingCost) * 0.1) : 0;
+    const totalAmount = round2(subtotal + shippingCost + tax);
+    if (credit && !(totalAmount < 0)) {
+      return res.status(400).json({ success: false, message: "A credit note needs an amount — that discount leaves nothing" });
+    }
+    const now = new Date();
+    const update = {
+      $set: { lineItems: lines, subtotal, tax, totalAmount, updatedAt: now },
+      $push: {
+        lineEdits: {
+          at: now,
+          by: actorOf(req),
+          added: [],
+          removed: [],
+          changed: [],
+          discountPercent: { from: was, to: d },
+          subtotal: { from: round2(order.subtotal), to: subtotal },
+          tax: { from: round2(order.tax), to: tax },
+          totalAmount: { from: round2(order.totalAmount), to: totalAmount },
+        },
+      },
+    };
+    if (d) update.$set.discountPercent = d;
+    else update.$unset = { discountPercent: "" };
+    // only while still unused and unchanged since it was read
+    const r = await col.updateOne(
+      {
+        _id,
+        updatedAt: order.updatedAt == null ? null : order.updatedAt,
+        paidAmount: { $in: [0, null] },
+        $and: [
+          { $or: [{ payments: { $exists: false } }, { payments: { $size: 0 } }] },
+          { $or: [{ creditApplications: { $exists: false } }, { creditApplications: { $size: 0 } }] },
+        ],
+      },
+      update,
+    );
+    if (!r.matchedCount) return res.status(409).json({ success: false, message: "The order changed meanwhile — reopen it and try again" });
+    console.log(`InFlow discount of ${order.invoiceNumber}: ${was}% → ${d}% by ${actorOf(req) || "?"}`);
+    return res.json(out({ discountPercent: d, subtotal, tax, totalAmount }, true));
+  } catch (e) {
+    console.error("InFlow order discount error:", e);
+    return res.status(500).json({ success: false, message: "Failed to change the discount" });
+  }
+});
+
 // ── PUT /inflow/salesorders/:id/prices ──────────────────────────────
 // Line prices of an UNPAID order (user 2026-12-18): no payment or credit of
 // any kind recorded, not a credit note. Body: { lines: [{ index, sku,
@@ -1558,7 +1698,7 @@ router.put("/salesorders/:id/prices", CREATE, async (req, res) => {
       const to = round2(price);
       const from = round2(li.unitPrice);
       if (to === from) continue;
-      const subTo = round2(num(li.quantity) * to);
+      const subTo = lineTotal(num(li.quantity), to, discountOf(order));
       delta += subTo - round2(li.subTotal);
       edited.push({ index, sku: li.sku || "", description: li.description || "", quantity: num(li.quantity), from, to, subTotalFrom: round2(li.subTotal), subTotalTo: subTo });
       li.unitPrice = to;
@@ -1641,6 +1781,9 @@ router.put("/salesorders/:id/lines", CREATE, async (req, res) => {
     // otherwise the order keeps what it has
     const sentShipping = "shippingCost" in body ? readShipping(body.shippingCost) : undefined;
     if (sentShipping === null) return res.status(400).json({ success: false, message: SHIPPING_BAD });
+    // the discount likewise: only when the page sent one
+    const sentDiscount = "discountPercent" in body ? readDiscount(body.discountPercent) : undefined;
+    if (sentDiscount === null) return res.status(400).json({ success: false, message: DISCOUNT_BAD });
 
     const db = await connectToDatabase();
     const col = db.collection(ORDERS);
@@ -1755,13 +1898,16 @@ router.put("/salesorders/:id/lines", CREATE, async (req, res) => {
     // a new line typed with a barcode only: our SKU from the mapping list
     await stampMappedSkus(db, added);
 
+    const discWas = discountOf(order);
+    const discountPercent = sentDiscount === undefined ? discWas : sentDiscount;
+    applyDiscount(next, discountPercent);
     const subtotal = round2(next.reduce((s, li) => s + num(li.subTotal), 0));
     const shipWas = shippingOf(order);
     const shippingCost = sentShipping === undefined ? shipWas : sentShipping;
     const tax = body.includeTax ? round2((subtotal + shippingCost) * 0.1) : 0;
     const totalAmount = round2(subtotal + shippingCost + tax);
     const newIds = cur.some((c) => !c.li.lineId);
-    if (!added.length && !removed.length && !changed.length && !newIds && tax === round2(order.tax) && shippingCost === shipWas) {
+    if (!added.length && !removed.length && !changed.length && !newIds && tax === round2(order.tax) && shippingCost === shipWas && discountPercent === discWas) {
       return res.json({
         success: true,
         changed: false,
@@ -1787,6 +1933,8 @@ router.put("/salesorders/:id/lines", CREATE, async (req, res) => {
     const set = { lineItems: next, subtotal, tax, totalAmount, isCreditNote: false, updatedAt: now };
     if (shippingCost || shipWas) set.shippingCost = shippingCost;
     const update = { $set: set };
+    if (discountPercent) set.discountPercent = discountPercent;
+    else if (discWas) update.$unset = { discountPercent: "" };
     const strip = (l) => ({ lineId: l.lineId, sku: l.sku || "", imbSku: l.imbSku || "", description: l.description || "", quantity: num(l.quantity), unitPrice: round2(l.unitPrice) });
     update.$push = {
       lineEdits: {
@@ -1796,6 +1944,7 @@ router.put("/salesorders/:id/lines", CREATE, async (req, res) => {
         removed: removed.slice(0, 500),
         changed: changed.slice(0, 500),
         ...(shippingCost !== shipWas ? { shippingCost: { from: shipWas, to: shippingCost } } : {}),
+        ...(discountPercent !== discWas ? { discountPercent: { from: discWas, to: discountPercent } } : {}),
         subtotal: { from: round2(order.subtotal), to: subtotal },
         tax: { from: round2(order.tax), to: tax },
         totalAmount: { from: round2(order.totalAmount), to: totalAmount },
@@ -1820,6 +1969,7 @@ router.put("/salesorders/:id/lines", CREATE, async (req, res) => {
       removed: removed.length,
       changedLines: changed.length,
       subtotal,
+      discountPercent,
       shippingCost,
       tax,
       totalAmount,
@@ -2146,7 +2296,7 @@ router.get("/customers", VIEW_CUSTOMERS, async (req, res) => {
     const custDocs = await db
       .collection(CUSTOMERS)
       .find(custMatch, {
-        projection: { name: 1, nameLower: 1, portalEnabled: 1, phone: 1, email: 1, address: 1, remark: 1, priceList: 1, defaultVendor: 1, paymentTermDays: 1 },
+        projection: { name: 1, nameLower: 1, portalEnabled: 1, phone: 1, email: 1, address: 1, remark: 1, priceList: 1, defaultVendor: 1, paymentTermDays: 1, discountPercent: 1 },
       })
       .limit(1000)
       .toArray();
@@ -2421,7 +2571,7 @@ router.get("/filters", VIEW_ORDERS, async (req, res) => {
     // a dispatch record often exists before any InFlow sales order does.
     const custDocs = await db
       .collection(CUSTOMERS)
-      .find({ name: { $nin: [null, ""] } }, { projection: { name: 1, defaultVendor: 1, paymentTermDays: 1 } })
+      .find({ name: { $nin: [null, ""] } }, { projection: { name: 1, defaultVendor: 1, paymentTermDays: 1, discountPercent: 1 } })
       .limit(2000)
       .toArray();
     const allCustomers = [...new Set(customers.concat(custDocs.map((c) => c.name)))].sort((a, b) =>
@@ -2447,10 +2597,12 @@ router.get("/filters", VIEW_ORDERS, async (req, res) => {
     const customerVendors = {};
     // the payment terms New Order starts with for a customer (days)
     const customerTerms = {};
+    const customerDiscounts = {};
     for (const c of custDocs) {
       const v = c.defaultVendor && optionByLower.get(String(c.defaultVendor).toLowerCase());
       if (v) customerVendors[String(c.name).toLowerCase()] = v;
       if (PAYMENT_TERM_DAYS.includes(c.paymentTermDays)) customerTerms[String(c.name).toLowerCase()] = c.paymentTermDays;
+      if (discountOf(c)) customerDiscounts[String(c.name).toLowerCase()] = discountOf(c);
     }
     return res.json({
       success: true,
@@ -2460,6 +2612,8 @@ router.get("/filters", VIEW_ORDERS, async (req, res) => {
       defaultVendor: def ? def.name : "",
       customerVendors,
       customerTerms,
+      // lower-case customer name → their discount rate (%)
+      customerDiscounts,
       paymentTermOptions: PAYMENT_TERM_DAYS,
     });
   } catch (e) {
@@ -2487,6 +2641,7 @@ function vendorView(doc, stats) {
   out.listed = !!d.listed;
   out.isDefault = !!d.isDefault; // the vendor New Order starts with
   out.mail = vendorMail.view(d.emailSettings); // its email settings, never the password
+  out.userMails = userMailsView(d); // the users who send from their own mailbox
   out.updatedAt = d.invoiceDetailsAt || null;
   out.updatedBy = d.invoiceDetailsBy || "";
   out.orderCount = (stats && stats.orderCount) || 0;
@@ -2557,7 +2712,7 @@ router.get("/vendors", VIEW_ORDERS, async (req, res) => {
     return res.json({ success: true, rows });
   } catch (e) {
     console.error("InFlow vendors error:", e);
-    return res.status(500).json({ success: false, message: "Failed to load vendors" });
+    return res.status(500).json({ success: false, message: "Failed to load companies" });
   }
 });
 
@@ -2567,14 +2722,14 @@ router.get("/vendors", VIEW_ORDERS, async (req, res) => {
 router.post("/vendors", CREATE, async (req, res) => {
   try {
     const name = customerNameOf(req.body && req.body.name);
-    if (!name) return res.status(400).json({ success: false, message: "The vendor's name is required" });
+    if (!name) return res.status(400).json({ success: false, message: "The company's name is required" });
     if (name.length > 200) return res.status(400).json({ success: false, message: "The name is too long (200 characters at most)" });
     const f = vendorFieldsOf(req.body, null);
     if (f.error) return res.status(400).json({ success: false, message: f.error });
     const db = await connectToDatabase();
     const nameLower = name.toLowerCase();
     const dup = await db.collection(VENDORS).findOne({ nameLower }, { projection: { name: 1 } });
-    if (dup) return res.status(409).json({ success: false, message: 'There is already a vendor called "' + dup.name + '"' });
+    if (dup) return res.status(409).json({ success: false, message: 'There is already a company called "' + dup.name + '"' });
     const now = new Date();
     const by = (req.user && req.user.username) || "";
     const doc = {
@@ -2599,7 +2754,7 @@ router.post("/vendors", CREATE, async (req, res) => {
     return res.json({ success: true, vendor: vendorView(doc) });
   } catch (e) {
     console.error("InFlow vendor create error:", e);
-    return res.status(500).json({ success: false, message: "Failed to add the vendor" });
+    return res.status(500).json({ success: false, message: "Failed to add the company" });
   }
 });
 
@@ -2611,7 +2766,7 @@ router.put("/vendors/:id", CREATE, async (req, res) => {
     const db = await connectToDatabase();
     const col = db.collection(VENDORS);
     const doc = await col.findOne({ _id: new ObjectId(req.params.id) });
-    if (!doc) return res.status(404).json({ success: false, message: "Vendor not found" });
+    if (!doc) return res.status(404).json({ success: false, message: "Company not found" });
     const f = vendorFieldsOf(req.body, doc.invoiceDetails);
     if (f.error) return res.status(400).json({ success: false, message: f.error });
     const now = new Date();
@@ -2627,18 +2782,18 @@ router.put("/vendors/:id", CREATE, async (req, res) => {
     const dropDefault = b.isDefault === false && !!doc.isDefault;
     if ("name" in b) {
       const name = customerNameOf(b.name);
-      if (!name) return res.status(400).json({ success: false, message: "The vendor's name is required" });
+      if (!name) return res.status(400).json({ success: false, message: "The company's name is required" });
       if (name.length > 200) return res.status(400).json({ success: false, message: "The name is too long (200 characters at most)" });
       if (name !== doc.name) {
         const used = await db.collection(ORDERS).countDocuments(vendorOrdersMatch(doc));
         if (used) {
           return res.status(409).json({
             success: false,
-            message: used + " order" + (used === 1 ? " uses" : "s use") + " this vendor's name, so it can't change",
+            message: used + " order" + (used === 1 ? " uses" : "s use") + " this company's name, so it can't change",
           });
         }
         const clash = await col.findOne({ nameLower: name.toLowerCase(), _id: { $ne: doc._id } }, { projection: { name: 1 } });
-        if (clash) return res.status(409).json({ success: false, message: 'There is already a vendor called "' + clash.name + '"' });
+        if (clash) return res.status(409).json({ success: false, message: 'There is already a company called "' + clash.name + '"' });
         set.name = name;
         set.nameLower = name.toLowerCase();
       }
@@ -2655,7 +2810,7 @@ router.put("/vendors/:id", CREATE, async (req, res) => {
     return res.json({ success: true, vendor: vendorView(after, stats) });
   } catch (e) {
     console.error("InFlow vendor update error:", e);
-    return res.status(500).json({ success: false, message: "Failed to save the vendor" });
+    return res.status(500).json({ success: false, message: "Failed to save the company" });
   }
 });
 
@@ -2666,12 +2821,12 @@ router.delete("/vendors/:id", CREATE, async (req, res) => {
     const db = await connectToDatabase();
     const col = db.collection(VENDORS);
     const doc = await col.findOne({ _id: new ObjectId(req.params.id) }, { projection: { name: 1 } });
-    if (!doc) return res.status(404).json({ success: false, message: "Vendor not found" });
+    if (!doc) return res.status(404).json({ success: false, message: "Company not found" });
     const used = await db.collection(ORDERS).countDocuments(vendorOrdersMatch(doc));
     if (used) {
       return res.status(409).json({
         success: false,
-        message: used + " order" + (used === 1 ? " uses" : "s use") + " this vendor, so it can't be deleted",
+        message: used + " order" + (used === 1 ? " uses" : "s use") + " this company, so it can't be deleted",
       });
     }
     await col.deleteOne({ _id: doc._id });
@@ -2681,7 +2836,7 @@ router.delete("/vendors/:id", CREATE, async (req, res) => {
     return res.json({ success: true });
   } catch (e) {
     console.error("InFlow vendor delete error:", e);
-    return res.status(500).json({ success: false, message: "Failed to delete the vendor" });
+    return res.status(500).json({ success: false, message: "Failed to delete the company" });
   }
 });
 
@@ -2707,16 +2862,68 @@ async function mailPartyOf(db, coll, id, name, fields) {
   if (name) return db.collection(coll).findOne({ nameLower: String(name).toLowerCase() }, proj);
   return null;
 }
-const mailVendorOf = (db, order) => mailPartyOf(db, VENDORS, order.vendorId, order.vendor, { emailSettings: 1 });
+const mailVendorOf = (db, order) => mailPartyOf(db, VENDORS, order.vendorId, order.vendor, { emailSettings: 1, userEmailSettings: 1 });
+
+// ── A user's own mailbox for a vendor (user ask 2026-12-31) ──────────
+// A vendor's email settings are the default every user sends from. A
+// colleague who must send from their own mailbox gets their own settings
+// for that vendor: userEmailSettings = [{ user: "<username, lower case>",
+// …the same fields }]. Their emails then go out from it; everyone else's,
+// and theirs for other vendors, from the default.
+const mailUserKey = (v) => String(v == null ? "" : v).trim().toLowerCase();
+const userMailList = (vendor) => (vendor && Array.isArray(vendor.userEmailSettings) ? vendor.userEmailSettings.filter((x) => x && x.user) : []);
+const userMailOf = (vendor, user) => {
+  const key = mailUserKey(user);
+  return (key && userMailList(vendor).find((x) => x.user === key)) || null;
+};
+function userMailsView(vendor) {
+  return userMailList(vendor)
+    .map((x) => ({ user: x.user, ...vendorMail.view(x) }))
+    .sort((a, b) => a.user.localeCompare(b.user));
+}
+// The vendor as this user sends from it: emailSettings = their own mailbox
+// when it is complete, else the vendor's default.
+function vendorAsSender(vendor, req) {
+  if (!vendor) return vendor;
+  const own = userMailOf(vendor, req && req.user && req.user.username);
+  if (own && vendorMail.view(own).ready) return { ...vendor, emailSettings: own, mailOwn: true };
+  return { ...vendor, mailOwn: false };
+}
+// The staff who can email invoices (they make orders or record payments).
+const canEmailInvoices = (u) => {
+  const perms = getPermissionsForRoles(rolesOfUser(u));
+  return hasPermission(perms, "inflow:order:create") || hasPermission(perms, "inflow:order:payment");
+};
+async function mailStaff(db) {
+  const users = await db
+    .collection(USERS)
+    .find({ active: { $ne: false } }, { projection: { username: 1, email: 1, role: 1, roles: 1 } })
+    .toArray();
+  return users
+    .filter((u) => u.username && canEmailInvoices(u))
+    .map((u) => ({ username: String(u.username), user: mailUserKey(u.username), email: u.email || "" }))
+    .sort((a, b) => a.user.localeCompare(b.user));
+}
+// ?user= of the three settings routes: "" = the vendor's default.
+// { key } or { error }.
+async function mailTargetUser(db, req, mustExist) {
+  const key = mailUserKey(req.query && req.query.user);
+  if (!key) return { key: "" };
+  if (key.length > 120) return { error: "Bad user" };
+  if (mustExist && !(await mailStaff(db)).some((u) => u.user === key)) {
+    return { error: '"' + key + '" is not a user who can email invoices' };
+  }
+  return { key };
+}
 const mailCustomerOf = (db, order) => mailPartyOf(db, CUSTOMERS, order.customerId, order.customerName, { email: 1, invoiceDetails: 1 });
 
 // Why an order can't be emailed yet ("" when it can).
 function mailNotReadyReason(order, vendor) {
   if (order && order.pendingApproval === true) return "This credit note is waiting for approval — it can't be emailed yet";
   const name = (vendor && vendor.name) || order.vendor || "";
-  if (!name) return "This order has no vendor, so there is no account to send it from.";
+  if (!name) return "This order has no company, so there is no account to send it from.";
   if (vendorMail.view(vendor && vendor.emailSettings).ready) return "";
-  return '"' + name + '" has no email settings yet — set them on InFlow → Vendor.';
+  return '"' + name + '" has no email settings yet — set them on InFlow → Company.';
 }
 
 // The subject, message and file name the Email Invoice dialog starts with.
@@ -2781,14 +2988,23 @@ router.put("/vendors/:id/email", CREATE, async (req, res) => {
     if (!ObjectId.isValid(req.params.id)) return res.status(400).json({ success: false, message: "Bad id" });
     const db = await connectToDatabase();
     const col = db.collection(VENDORS);
-    const doc = await col.findOne({ _id: new ObjectId(req.params.id) }, { projection: { name: 1, emailSettings: 1 } });
-    if (!doc) return res.status(404).json({ success: false, message: "Vendor not found" });
-    const r = vendorMail.settingsFrom(req.body, doc.emailSettings);
+    const doc = await col.findOne({ _id: new ObjectId(req.params.id) }, { projection: { name: 1, emailSettings: 1, userEmailSettings: 1 } });
+    if (!doc) return res.status(404).json({ success: false, message: "Company not found" });
+    const target = await mailTargetUser(db, req, true);
+    if (target.error) return res.status(400).json({ success: false, message: target.error });
+    const current = target.key ? userMailOf(doc, target.key) : doc.emailSettings;
+    const r = vendorMail.settingsFrom(req.body, current);
     if (r.error) return res.status(400).json({ success: false, message: r.error });
     const now = new Date();
     const settings = { ...r.settings, updatedAt: now, updatedBy: (req.user && req.user.username) || "" };
+    if (target.key) {
+      // one user's own mailbox for this vendor
+      const list = userMailList(doc).filter((x) => x.user !== target.key).concat([{ user: target.key, ...settings }]);
+      await col.updateOne({ _id: doc._id }, { $set: { userEmailSettings: list, listed: true, updatedAt: now } });
+      return res.json({ success: true, user: target.key, mail: vendorMail.view(settings), userMails: userMailsView({ userEmailSettings: list }) });
+    }
     await col.updateOne({ _id: doc._id }, { $set: { emailSettings: settings, listed: true, updatedAt: now } });
-    return res.json({ success: true, mail: vendorMail.view(settings) });
+    return res.json({ success: true, user: "", mail: vendorMail.view(settings), userMails: userMailsView(doc) });
   } catch (e) {
     console.error("InFlow vendor email settings error:", e && e.message);
     return res.status(500).json({ success: false, message: "Failed to save the email settings" });
@@ -2803,9 +3019,11 @@ router.post("/vendors/:id/email/test", CREATE, async (req, res) => {
     if (!ObjectId.isValid(req.params.id)) return res.status(400).json({ success: false, message: "Bad id" });
     const db = await connectToDatabase();
     const col = db.collection(VENDORS);
-    const doc = await col.findOne({ _id: new ObjectId(req.params.id) }, { projection: { name: 1, emailSettings: 1 } });
-    if (!doc) return res.status(404).json({ success: false, message: "Vendor not found" });
-    const s = doc.emailSettings;
+    const doc = await col.findOne({ _id: new ObjectId(req.params.id) }, { projection: { name: 1, emailSettings: 1, userEmailSettings: 1 } });
+    if (!doc) return res.status(404).json({ success: false, message: "Company not found" });
+    const target = await mailTargetUser(db, req, false);
+    if (target.error) return res.status(400).json({ success: false, message: target.error });
+    const s = target.key ? userMailOf(doc, target.key) : doc.emailSettings;
     if (!vendorMail.view(s).ready) return res.status(400).json({ success: false, message: "Save the email settings first" });
     const to = vendorMail.addressList(req.body && req.body.to, 3);
     if (to.error) return res.status(400).json({ success: false, message: to.error });
@@ -2823,7 +3041,7 @@ router.post("/vendors/:id/email/test", CREATE, async (req, res) => {
             subject: "Test email — " + (s.displayName || doc.name),
             text:
               "This is a test from the iMobile Dashboard.\n\n" +
-              "It was sent with the email settings of the vendor \"" + doc.name + "\", so invoices of its orders can be emailed from " + s.email + ".\n\n" +
+              "It was sent with " + (target.key ? target.key + "'s own email settings for" : "the email settings of") + " the company \"" + doc.name + "\", so invoices of its orders can be emailed from " + s.email + ".\n\n" +
               "Nothing needs to be done with this message.",
           },
           doc.name,
@@ -2838,16 +3056,42 @@ router.post("/vendors/:id/email/test", CREATE, async (req, res) => {
       message = vendorMail.errorMessage(e, s);
       console.warn("InFlow vendor email test failed:", JSON.stringify(doc.name), (e && e.code) || "", message);
     }
+    const after = { ...s, testedAt: now, testOk: ok, testedBy: by, testError: ok ? "" : message };
+    if (!ok) delete after.testedBy;
+    if (target.key) {
+      // the result is kept on that user's entry (read again: the check takes a while)
+      const fresh = await col.findOne({ _id: doc._id }, { projection: { userEmailSettings: 1 } });
+      const list = userMailList(fresh).map((x) => {
+        if (x.user !== target.key) return x;
+        const y = { ...x, testedAt: now, testOk: ok, testedBy: by };
+        if (ok) delete y.testError;
+        else y.testError = message;
+        return y;
+      });
+      await col.updateOne({ _id: doc._id }, { $set: { userEmailSettings: list } });
+      return res.json({ success: true, ok, sent: ok && !!sendTo, to: sendTo, message, user: target.key, mail: vendorMail.view(after), userMails: userMailsView({ userEmailSettings: list }) });
+    }
     const set = { "emailSettings.testedAt": now, "emailSettings.testOk": ok, "emailSettings.testedBy": by };
     const update = ok
       ? { $set: set, $unset: { "emailSettings.testError": "" } }
       : { $set: { ...set, "emailSettings.testError": message } };
     await col.updateOne({ _id: doc._id }, update);
-    const after = { ...s, testedAt: now, testOk: ok, testError: ok ? "" : message };
-    return res.json({ success: true, ok, sent: ok && !!sendTo, to: sendTo, message, mail: vendorMail.view(after) });
+    return res.json({ success: true, ok, sent: ok && !!sendTo, to: sendTo, message, user: "", mail: vendorMail.view(after), userMails: userMailsView(doc) });
   } catch (e) {
     console.error("InFlow vendor email test error:", e && e.message);
     return res.status(500).json({ success: false, message: "Failed to check the email settings" });
+  }
+});
+
+// GET /inflow/mail-users → the staff who can email invoices, for the Email
+// settings dialog's "mailbox of" list.
+router.get("/mail-users", CREATE, async (req, res) => {
+  try {
+    const db = await connectToDatabase();
+    return res.json({ success: true, users: await mailStaff(db), me: mailUserKey(req.user && req.user.username) });
+  } catch (e) {
+    console.error("InFlow mail users error:", e && e.message);
+    return res.status(500).json({ success: false, message: "Failed to load the users" });
   }
 });
 
@@ -2856,12 +3100,25 @@ router.delete("/vendors/:id/email", CREATE, async (req, res) => {
   try {
     if (!ObjectId.isValid(req.params.id)) return res.status(400).json({ success: false, message: "Bad id" });
     const db = await connectToDatabase();
+    const target = await mailTargetUser(db, req, false);
+    if (target.error) return res.status(400).json({ success: false, message: target.error });
+    if (target.key) {
+      // one user's own mailbox: they send from the vendor's default again
+      const col = db.collection(VENDORS);
+      const doc = await col.findOne({ _id: new ObjectId(req.params.id) }, { projection: { emailSettings: 1, userEmailSettings: 1 } });
+      if (!doc) return res.status(404).json({ success: false, message: "Company not found" });
+      const list = userMailList(doc).filter((x) => x.user !== target.key);
+      await col.updateOne({ _id: doc._id }, { $set: { userEmailSettings: list, updatedAt: new Date() } });
+      console.log("InFlow vendor email settings of user removed:", req.params.id, target.key, "by", (req.user && req.user.username) || "?");
+      return res.json({ success: true, user: target.key, mail: vendorMail.view(null), userMails: userMailsView({ userEmailSettings: list }) });
+    }
     const r = await db
       .collection(VENDORS)
       .updateOne({ _id: new ObjectId(req.params.id) }, { $unset: { emailSettings: "" }, $set: { updatedAt: new Date() } });
-    if (!r.matchedCount) return res.status(404).json({ success: false, message: "Vendor not found" });
+    if (!r.matchedCount) return res.status(404).json({ success: false, message: "Company not found" });
     console.log("InFlow vendor email settings removed:", req.params.id, "by", (req.user && req.user.username) || "?");
-    return res.json({ success: true, mail: vendorMail.view(null) });
+    const left = await db.collection(VENDORS).findOne({ _id: new ObjectId(req.params.id) }, { projection: { userEmailSettings: 1 } });
+    return res.json({ success: true, user: "", mail: vendorMail.view(null), userMails: userMailsView(left) });
   } catch (e) {
     console.error("InFlow vendor email remove error:", e && e.message);
     return res.status(500).json({ success: false, message: "Failed to remove the email settings" });
@@ -2879,7 +3136,8 @@ router.get("/salesorders/:id/email", EMAIL_INVOICE, async (req, res) => {
       .collection(ORDERS)
       .findOne({ _id: new ObjectId(req.params.id) }, { projection: { lineItems: 0, payments: 0 } });
     if (!order) return res.status(404).json({ success: false, message: "Not found" });
-    const [vendor, customer] = await Promise.all([mailVendorOf(db, order), mailCustomerOf(db, order)]);
+    const [vendor0, customer] = await Promise.all([mailVendorOf(db, order), mailCustomerOf(db, order)]);
+    const vendor = vendorAsSender(vendor0, req);
     const m = vendorMail.view(vendor && vendor.emailSettings);
     const to = String((customer && customer.email) || "").trim();
     return res.json({
@@ -2889,6 +3147,8 @@ router.get("/salesorders/:id/email", EMAIL_INVOICE, async (req, res) => {
         displayName: m.displayName || (vendor && vendor.name) || order.vendor || "",
         email: m.email,
         ready: m.ready,
+        // true = this user's own mailbox for the vendor, not the default
+        own: !!(vendor && vendor.mailOwn),
         reason: mailNotReadyReason(order, vendor),
       },
       to,
@@ -2925,7 +3185,8 @@ router.post("/salesorders/:id/email", EMAIL_INVOICE, async (req, res) => {
     const _id = new ObjectId(req.params.id);
     const order = await db.collection(ORDERS).findOne({ _id }, { projection: { lineItems: 0, payments: 0, emailLog: 0 } });
     if (!order) return res.status(404).json({ success: false, message: "Not found" });
-    const [vendor, customer] = await Promise.all([mailVendorOf(db, order), mailCustomerOf(db, order)]);
+    const [vendor0, customer] = await Promise.all([mailVendorOf(db, order), mailCustomerOf(db, order)]);
+    const vendor = vendorAsSender(vendor0, req);
     const reason = mailNotReadyReason(order, vendor);
     if (reason) return res.status(409).json({ success: false, message: reason });
     const settings = vendor.emailSettings;
@@ -4869,7 +5130,7 @@ router.post("/dispatch/manual/:id/order", CREATE, async (req, res) => {
     const customerName = String(b.customerName || rec.customerName || "").trim();
     if (!customerName) return res.status(400).json({ success: false, message: "Customer is required" });
     const vendorName = canonicalVendor(b.vendor);
-    if (!vendorName) return res.status(400).json({ success: false, message: "Supplier is required" });
+    if (!vendorName) return res.status(400).json({ success: false, message: "Company is required" });
 
     const ids = {};
     const lineItems = [];
@@ -5605,7 +5866,7 @@ router.post("/creditnotes", PAY, async (req, res) => {
     const customerName = String(p.customerName || "").trim();
     const vendorName = canonicalVendor(p.vendor);
     if (!customerName) return res.status(400).json({ success: false, message: "Customer is required" });
-    if (!vendorName) return res.status(400).json({ success: false, message: "Supplier is required" });
+    if (!vendorName) return res.status(400).json({ success: false, message: "Company is required" });
 
     const lineItems = [];
     let lineNo = 0;
@@ -5643,13 +5904,11 @@ router.post("/creditnotes", PAY, async (req, res) => {
     }
     if (!lineItems.length) return res.status(400).json({ success: false, message: "Add at least one line" });
     if (lineItems.length > 500) return res.status(400).json({ success: false, message: "Too many lines (500 at most)" });
-
-    const subtotal = round2(lineItems.reduce((s, li) => s + li.subTotal, 0));
-    const tax = p.includeTax === false ? 0 : round2(subtotal * GST_RATE);
-    const totalAmount = round2(subtotal + tax);
-    if (!(totalAmount < 0)) {
-      return res.status(400).json({ success: false, message: "A credit note needs an amount — give at least one line a price" });
-    }
+    // discount: what the page sent ("" = none); not sent = the customer's
+    const sentDiscount = "discountPercent" in p ? readDiscount(p.discountPercent) : undefined;
+    if (sentDiscount === null) return res.status(400).json({ success: false, message: DISCOUNT_BAD });
+    const NO_AMOUNT = "A credit note needs an amount — give at least one line a price";
+    if (!lineItems.some((li) => li.subTotal < 0)) return res.status(400).json({ success: false, message: NO_AMOUNT });
 
     const db = await connectToDatabase();
     await ensureOrderIndexes(db);
@@ -5659,6 +5918,15 @@ router.post("/creditnotes", PAY, async (req, res) => {
     const now = new Date();
     const customerId = await upsertNamed(db, CUSTOMERS, customerName, now);
     const vendorId = await upsertNamed(db, VENDORS, vendorName, now);
+    let discountPercent = sentDiscount || 0;
+    if (sentDiscount === undefined) {
+      discountPercent = discountOf(await db.collection(CUSTOMERS).findOne({ _id: customerId }, { projection: { discountPercent: 1 } }));
+    }
+    if (discountPercent) applyDiscount(lineItems, discountPercent);
+    const subtotal = round2(lineItems.reduce((s, li) => s + li.subTotal, 0));
+    const tax = p.includeTax === false ? 0 : round2(subtotal * GST_RATE);
+    const totalAmount = round2(subtotal + tax);
+    if (!(totalAmount < 0)) return res.status(400).json({ success: false, message: NO_AMOUNT });
 
     // The warning label: lines this customer was never supplied. Worked out
     // before the mapped SKUs are stamped, on the same data the dialog asked.
@@ -5690,6 +5958,7 @@ router.post("/creditnotes", PAY, async (req, res) => {
       invoiceDateRaw: dateRaw,
       invoiceUrl: null,
       subtotal,
+      ...(discountPercent ? { discountPercent } : {}),
       tax,
       totalAmount,
       isCreditNote: true,
@@ -5726,6 +5995,7 @@ router.post("/creditnotes", PAY, async (req, res) => {
       lines: lineItems.length,
       neverOrdered,
       subtotal,
+      discountPercent,
       tax,
       totalAmount,
       creditAmount: round2(-totalAmount),
