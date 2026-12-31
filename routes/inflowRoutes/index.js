@@ -177,6 +177,16 @@ const CUSTOMER_PRICE_LISTS = {
   wholesale: { label: "Wholesale", field: "priceWholesale" },
 };
 const CUSTOMER_FIELDS = { phone: 60, email: 200, address: 500, remark: 2000 };
+// Payment terms (user 2026-12-31): each customer has one of these, in days.
+// A new order takes its customer's; it can be changed on the order.
+const PAYMENT_TERM_DAYS = [10, 15, 30, 60];
+// → 0 (no terms) | one of the options | null (not an option)
+function termDaysOf(v) {
+  if (v == null || String(v).trim() === "") return 0;
+  const x = Number(v);
+  return PAYMENT_TERM_DAYS.includes(x) ? x : null;
+}
+const TERMS_BAD = "Payment terms are 10, 15, 30 or 60 days";
 const STOCK_ITEMS = "imb_stock_items";
 // Price Monitoring's "price still to be set" value.
 const PLACEHOLDER_RATE = 9999.99;
@@ -194,6 +204,8 @@ function customerView(doc) {
     remark: d.remark || "",
     priceList: pl,
     priceListLabel: pl ? CUSTOMER_PRICE_LISTS[pl].label : "",
+    // days to pay; null = none set
+    paymentTermDays: PAYMENT_TERM_DAYS.includes(d.paymentTermDays) ? d.paymentTermDays : null,
     // the vendor New Order starts with for this customer ("" = the default vendor)
     defaultVendor: d.defaultVendor || "",
   };
@@ -218,6 +230,12 @@ function customerFieldsOf(body) {
     if (v && !CUSTOMER_PRICE_LISTS[v]) return { error: "Unknown price list" };
     if (v) set.priceList = v;
     else unset.priceList = "";
+  }
+  if ("paymentTermDays" in b) {
+    const v = termDaysOf(b.paymentTermDays);
+    if (v == null) return { error: TERMS_BAD };
+    if (v) set.paymentTermDays = v;
+    else unset.paymentTermDays = "";
   }
   // Default vendor (2026-12-29): the callers check it is a vendor we know.
   if ("defaultVendor" in b) {
@@ -416,8 +434,10 @@ function readShipping(v) {
 }
 const SHIPPING_BAD = "The shipping cost must be 0 or more";
 const cleanRemark = (v) => String(v == null ? "" : v).replace(/\r\n?/g, "\n").replace(/[ \t]+\n/g, "\n").trim().slice(0, REMARK_MAX);
-// fields of an order that stay inside the dashboard
-const HIDDEN_FROM_CUSTOMER = ["remark", "remarkAt", "remarkBy", "creditReason"];
+// Fields of an order that stay inside the dashboard. The remark itself is
+// printed on the order's PDF (user's example, 2026-12-31), so the customer's
+// own pages get it too — who wrote it and when stay inside.
+const HIDDEN_FROM_CUSTOMER = ["remarkAt", "remarkBy", "creditReason", "paymentTermAt", "paymentTermBy"];
 
 // The order's lines against its record's: Map(order line index → record
 // line index) when every line pairs with exactly one live record line —
@@ -968,6 +988,9 @@ router.post("/salesorders", CREATE, async (req, res) => {
     const shippingCost = readShipping(p.shippingCost);
     if (shippingCost == null) return res.status(400).json({ success: false, message: SHIPPING_BAD });
     const remark = cleanRemark(p.remark);
+    // payment terms: what the page sent ("" = none); not sent = the customer's
+    const sentTerms = "paymentTermDays" in p ? termDaysOf(p.paymentTermDays) : undefined;
+    if (sentTerms === null) return res.status(400).json({ success: false, message: TERMS_BAD });
 
     const lineItems = [];
     for (const li of Array.isArray(p.lineItems) ? p.lineItems : []) {
@@ -1012,6 +1035,12 @@ router.post("/salesorders", CREATE, async (req, res) => {
     const tax = round2(p.tax);
     const totalAmount = round2(subtotal + shippingCost + tax);
     const dateRaw = p.invoiceDate != null && String(p.invoiceDate).trim() ? String(p.invoiceDate).trim() : null;
+    let paymentTermDays = sentTerms || 0;
+    if (sentTerms === undefined && totalAmount >= 0) {
+      const cust = await db.collection(CUSTOMERS).findOne({ _id: customerId }, { projection: { paymentTermDays: 1 } });
+      paymentTermDays = cust && PAYMENT_TERM_DAYS.includes(cust.paymentTermDays) ? cust.paymentTermDays : 0;
+    }
+    if (totalAmount < 0) paymentTermDays = 0; // a credit has nothing to pay
     // taken last, so an order that is refused above uses no number
     invoiceNumber = await takeNumber(db);
     const doc = {
@@ -1028,6 +1057,7 @@ router.post("/salesorders", CREATE, async (req, res) => {
       ...(shippingCost ? { shippingCost } : {}),
       tax,
       totalAmount,
+      ...(paymentTermDays ? { paymentTermDays } : {}),
       isCreditNote: totalAmount < 0,
       lineItems,
       paidAmount: 0,
@@ -1080,6 +1110,7 @@ router.post("/salesorders", CREATE, async (req, res) => {
       subtotal,
       shippingCost,
       totalAmount,
+      paymentTermDays: paymentTermDays || null,
       dispatchId: (dispatch && !dispatch.error && dispatch.id) || null,
       dispatchError: (dispatch && dispatch.error) || null,
     });
@@ -1434,6 +1465,37 @@ const saveRemark = (forCredit) => async (req, res) => {
   }
 };
 router.put("/salesorders/:id/remark", CREATE, saveRemark(false));
+
+// ── PUT /inflow/salesorders/:id/payment-terms ───────────────────────
+// Change one order's payment terms (user 2026-12-31): body
+// { paymentTermDays: 10 | 15 | 30 | 60 | "" (none) }. The customer's own
+// terms are not touched. Like the remark it changes no money, so any order
+// can have it changed at any time and updatedAt stays.
+router.put("/salesorders/:id/payment-terms", CREATE, async (req, res) => {
+  try {
+    if (!ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ success: false, message: "Bad id" });
+    }
+    const days = termDaysOf((req.body || {}).paymentTermDays);
+    if (days == null) return res.status(400).json({ success: false, message: TERMS_BAD });
+    const db = await connectToDatabase();
+    const col = db.collection(ORDERS);
+    const _id = new ObjectId(req.params.id);
+    const doc = await col.findOne({ _id }, { projection: { invoiceNumber: 1, totalAmount: 1, paymentTermDays: 1 } });
+    if (!doc) return res.status(404).json({ success: false, message: "Not found" });
+    if (num(doc.totalAmount) < 0) {
+      return res.status(400).json({ success: false, message: "A credit note has no payment terms" });
+    }
+    const previous = PAYMENT_TERM_DAYS.includes(doc.paymentTermDays) ? doc.paymentTermDays : null;
+    if ((previous || 0) === days) return res.json({ success: true, paymentTermDays: days || null, changed: false });
+    const stamp = { paymentTermAt: new Date(), paymentTermBy: actorOf(req) };
+    await col.updateOne({ _id }, days ? { $set: { paymentTermDays: days, ...stamp } } : { $set: stamp, $unset: { paymentTermDays: "" } });
+    return res.json({ success: true, paymentTermDays: days || null, changed: true, previous });
+  } catch (e) {
+    console.error("InFlow payment terms error:", e);
+    return res.status(500).json({ success: false, message: "Failed to save the payment terms" });
+  }
+});
 router.put("/creditnotes/:id/remark", PAY, saveRemark(true));
 
 // ── PUT /inflow/salesorders/:id/prices ──────────────────────────────
@@ -2084,7 +2146,7 @@ router.get("/customers", VIEW_CUSTOMERS, async (req, res) => {
     const custDocs = await db
       .collection(CUSTOMERS)
       .find(custMatch, {
-        projection: { name: 1, nameLower: 1, portalEnabled: 1, phone: 1, email: 1, address: 1, remark: 1, priceList: 1, defaultVendor: 1 },
+        projection: { name: 1, nameLower: 1, portalEnabled: 1, phone: 1, email: 1, address: 1, remark: 1, priceList: 1, defaultVendor: 1, paymentTermDays: 1 },
       })
       .limit(1000)
       .toArray();
@@ -2359,7 +2421,7 @@ router.get("/filters", VIEW_ORDERS, async (req, res) => {
     // a dispatch record often exists before any InFlow sales order does.
     const custDocs = await db
       .collection(CUSTOMERS)
-      .find({ name: { $nin: [null, ""] } }, { projection: { name: 1, defaultVendor: 1 } })
+      .find({ name: { $nin: [null, ""] } }, { projection: { name: 1, defaultVendor: 1, paymentTermDays: 1 } })
       .limit(2000)
       .toArray();
     const allCustomers = [...new Set(customers.concat(custDocs.map((c) => c.name)))].sort((a, b) =>
@@ -2383,9 +2445,12 @@ router.get("/filters", VIEW_ORDERS, async (req, res) => {
     const optionByLower = new Map(vendorOptions.map((v) => [String(v).toLowerCase(), v]));
     const def = vendorDocs.find((v) => v.isDefault);
     const customerVendors = {};
+    // the payment terms New Order starts with for a customer (days)
+    const customerTerms = {};
     for (const c of custDocs) {
       const v = c.defaultVendor && optionByLower.get(String(c.defaultVendor).toLowerCase());
       if (v) customerVendors[String(c.name).toLowerCase()] = v;
+      if (PAYMENT_TERM_DAYS.includes(c.paymentTermDays)) customerTerms[String(c.name).toLowerCase()] = c.paymentTermDays;
     }
     return res.json({
       success: true,
@@ -2394,6 +2459,8 @@ router.get("/filters", VIEW_ORDERS, async (req, res) => {
       vendorOptions,
       defaultVendor: def ? def.name : "",
       customerVendors,
+      customerTerms,
+      paymentTermOptions: PAYMENT_TERM_DAYS,
     });
   } catch (e) {
     console.error("InFlow filters error:", e);
@@ -3424,10 +3491,13 @@ router.get("/statement/order/:id", STATEMENT, async (req, res) => {
       .aggregate([
         { $match: { _id: new ObjectId(req.params.id), customerName: name, pendingApproval: { $ne: true } } },
         { $addFields: DERIVED },
-        { $project: { payments: 0, emailLog: 0, emailedAt: 0, emailedTo: 0, lineEdits: 0, remark: 0, remarkAt: 0, remarkBy: 0, creditReason: 0 } },
+        { $project: { payments: 0, emailLog: 0, emailedAt: 0, emailedTo: 0, lineEdits: 0, remarkAt: 0, remarkBy: 0, paymentTermAt: 0, paymentTermBy: 0 } },
       ])
       .toArray();
     if (!order) return res.status(404).json({ success: false, message: "Not found" });
+    // the remark prints on its PDF (an older credit note keeps it as creditReason)
+    order.remark = order.remark || order.creditReason || "";
+    delete order.creditReason;
     // Per-line dispatch progress for the expanded line-items table.
     await attachDispatchState(db, [order]);
     // no InFlow PDF: the generated invoice's parties
